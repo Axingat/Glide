@@ -236,11 +236,13 @@ struct PanConfig {
     var maxVelocity: Double
 
     static let sensitivityRange = 0.5...3.0
+    /// 升级后的默认侧键方向：向右拖 → 向左滚（内容跟手）。
+    static let defaultReverse = true
 
     init(enabled: Bool = true,
          backButtonNumber: Int64 = 3,
          sensitivity: Double = 1.25,
-         reverse: Bool = false,
+         reverse: Bool = PanConfig.defaultReverse,
          clickDistanceThreshold: Double = 3.0,
          clickDurationThreshold: TimeInterval = 0.25,
          releaseVelocityThreshold: Double = 40.0,
@@ -271,8 +273,29 @@ struct PanConfig {
     }
 
     /// 内部横向位移「向右为正」；CGEvent 的 axis2 正方向是向左，发给系统时再取反。
+    /// reverse = true（默认）时，向右拖动产生负的内部位移 → axis2 为正 → 向左滚。
     var scale: Double {
         (reverse ? -1.0 : 1.0) * sensitivity
+    }
+}
+
+/// 一次性设置迁移。版本 1 把侧键方向默认改成反向；只迁移这一个键。
+enum SettingsMigration {
+    static let currentVersion = 1
+
+    struct PanReverseDecision: Equatable {
+        let reverse: Bool
+        let needsWrite: Bool
+    }
+
+    /// 旧版本（含没有版本键的安装）一律置为反向；已迁移过则完全保留用户当前值。
+    static func panReverse(storedVersion: Int,
+                           storedReverse: Bool) -> PanReverseDecision {
+        if storedVersion < currentVersion {
+            return PanReverseDecision(reverse: PanConfig.defaultReverse,
+                                      needsWrite: true)
+        }
+        return PanReverseDecision(reverse: storedReverse, needsWrite: false)
     }
 }
 
@@ -520,6 +543,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         static let panSensitivity = "panSensitivity"
         static let panReverse = "panReverse"
         static let backButton = "backButtonNumber"
+        static let settingsVersion = "settingsVersion"
     }
 
     private static let rateChoices: [(rate: Double, label: String)] = [
@@ -542,7 +566,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var maxVelocity = 8.0
     private var stopSpeed = 5.0                    // pt/s
     private var panSensitivity = 1.25
-    private var panReverse = false
+    private var panReverse = PanConfig.defaultReverse
     private var backButtonNumber: Int64 = 3
 
     private var trusted = false
@@ -580,7 +604,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Key.maxVelocity: 8.0,
             Key.stopSpeed: 5.0,
             Key.panSensitivity: 1.25,
-            Key.panReverse: false,
+            Key.panReverse: PanConfig.defaultReverse,
             Key.backButton: 3,
         ])
         loadSettings()
@@ -611,11 +635,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stopSpeed = config.stopThreshold * 1000.0
         engine.config = config
 
+        // 一次性迁移：旧版本（无 settingsVersion）强制把侧键反向置为开；
+        // 已迁移过则保留用户后来手动切换的值。只写这两个键，不动其他设置。
+        let storedVersion = defaults.integer(forKey: Key.settingsVersion)
+        let storedReverse = defaults.bool(forKey: Key.panReverse)
+        let migration = SettingsMigration.panReverse(storedVersion: storedVersion,
+                                                     storedReverse: storedReverse)
+        panReverse = migration.reverse
+        if migration.needsWrite {
+            defaults.set(panReverse, forKey: Key.panReverse)
+            defaults.set(SettingsMigration.currentVersion, forKey: Key.settingsVersion)
+        }
+
         let pan = PanConfig(
             enabled: enabled,
             backButtonNumber: Int64(defaults.integer(forKey: Key.backButton)),
             sensitivity: defaults.double(forKey: Key.panSensitivity),
-            reverse: defaults.bool(forKey: Key.panReverse)
+            reverse: panReverse
         ).sanitized()
         panSensitivity = pan.sensitivity
         panReverse = pan.reverse
@@ -930,7 +966,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         maxVelocity = 8.0
         stopSpeed = 5.0
         panSensitivity = 1.25
-        panReverse = false
+        panReverse = PanConfig.defaultReverse
         backButtonNumber = 3
         applyConfig()
         persistSettings()
@@ -1480,6 +1516,7 @@ enum SelfTest {
         testPhysicsStop(&harness)
         testImpulseAndReverse(&harness)
         testPresetDecay(&harness)
+        testPanReverseMigration(&harness)
         testWheelUnits(&harness)
         testSyntheticEvent(&harness)
         testPanDirectionAndSensitivity(&harness)
@@ -1683,6 +1720,38 @@ enum SelfTest {
                      distance, time / 1000))
     }
 
+    private static func testPanReverseMigration(_ harness: inout Harness) {
+        print("\n[迁移] 侧键反向默认值")
+        let oldFalse = SettingsMigration.panReverse(storedVersion: 0, storedReverse: false)
+        harness.check(oldFalse.reverse && oldFalse.needsWrite,
+                      "旧版本 + 旧值 false → 强制反向并写入")
+
+        let oldTrue = SettingsMigration.panReverse(storedVersion: 0, storedReverse: true)
+        harness.check(oldTrue.reverse && oldTrue.needsWrite,
+                      "旧版本 + 旧值 true → 仍为反向并写入")
+
+        let migratedFalse = SettingsMigration.panReverse(
+            storedVersion: SettingsMigration.currentVersion,
+            storedReverse: false
+        )
+        harness.check(!migratedFalse.reverse && !migratedFalse.needsWrite,
+                      "已迁移 + 用户关掉 → 不覆盖")
+
+        let migratedTrue = SettingsMigration.panReverse(
+            storedVersion: SettingsMigration.currentVersion,
+            storedReverse: true
+        )
+        harness.check(migratedTrue.reverse && !migratedTrue.needsWrite,
+                      "已迁移 + 用户开启 → 保留")
+
+        let future = SettingsMigration.panReverse(
+            storedVersion: SettingsMigration.currentVersion + 1,
+            storedReverse: false
+        )
+        harness.check(!future.reverse && !future.needsWrite,
+                      "更高版本 → 不覆盖")
+    }
+
     private static func testWheelUnits(_ harness: inout Harness) {
         print("\n[5] 物理事件单位归一")
         harness.check(InertiaEngine.wheelUnits(lineDelta: 1, pointDelta: 10,
@@ -1772,31 +1841,39 @@ enum SelfTest {
         harness.check(p.mouseMoved(to: point(102), timestamp: 1000.01).isEmpty,
                       "移动 < 3 点不产生滚动事件")
         let began = p.mouseMoved(to: point(110), timestamp: 1000.02)
-        harness.check(began == [.scroll(delta: 10, phase: .began)],
-                      "向右移动 10 点 → 内部 +10 点 began",
+        harness.check(began == [.scroll(delta: -10, phase: .began)],
+                      "默认档：向右拖动 10 点 → 内部 -10（符号相反）",
                       "\(began)")
+        if case .scroll(let defaultDelta, _) = began.first ?? .scroll(delta: 0, phase: .ended),
+           let defaultEvent = SyntheticScroll.gestureEvent(axis: .horizontal,
+                                                           deltaPoints: Int(defaultDelta),
+                                                           phase: .began) {
+            harness.check(defaultDelta < 0 &&
+                          defaultEvent.getIntegerValueField(.scrollWheelEventPointDeltaAxis2) > 0,
+                          "默认档：axis2 为正（向左滚），与拖动位移符号相反")
+        }
         let changed = p.mouseMoved(to: point(115), timestamp: 1000.03)
-        harness.check(changed == [.scroll(delta: 5, phase: .changed)],
+        harness.check(changed == [.scroll(delta: -5, phase: .changed)],
                       "继续右移 → changed 位移线性",
                       "\(changed)")
         let back = p.mouseMoved(to: point(110), timestamp: 1000.04)
-        harness.check(back == [.scroll(delta: -5, phase: .changed)],
-                      "反向移动立即反向",
+        harness.check(back == [.scroll(delta: 5, phase: .changed)],
+                      "左移立即反向",
                       "\(back)")
 
         var fast = PanMachine(config: PanConfig(sensitivity: 2.0))
         _ = fast.mouseDown(button: 3, at: point(100), timestamp: 1000)
         let fastBegan = fast.mouseMoved(to: point(110), timestamp: 1000.02)
-        harness.check(fastBegan == [.scroll(delta: 20, phase: .began)],
-                      "灵敏度 2× 时位移严格加倍",
+        harness.check(fastBegan == [.scroll(delta: -20, phase: .began)],
+                      "灵敏度 2× 时幅度严格加倍",
                       "\(fastBegan)")
 
-        var reversed = PanMachine(config: PanConfig(sensitivity: 1.0, reverse: true))
-        _ = reversed.mouseDown(button: 3, at: point(100), timestamp: 1000)
-        let reversedBegan = reversed.mouseMoved(to: point(110), timestamp: 1000.02)
-        harness.check(reversedBegan == [.scroll(delta: -10, phase: .began)],
-                      "反向开关翻转平移方向",
-                      "\(reversedBegan)")
+        var unreversed = PanMachine(config: PanConfig(sensitivity: 1.0, reverse: false))
+        _ = unreversed.mouseDown(button: 3, at: point(100), timestamp: 1000)
+        let unreversedBegan = unreversed.mouseMoved(to: point(110), timestamp: 1000.02)
+        harness.check(unreversedBegan == [.scroll(delta: 10, phase: .began)],
+                      "关闭侧键反向 → 翻回正方向",
+                      "\(unreversedBegan)")
     }
 
     private static func testPanPhasesAndRelease(_ harness: inout Harness) {
@@ -1825,11 +1902,11 @@ enum SelfTest {
         harness.check(phases.contains(.changed), "中间有 changed")
         harness.check(phases.last == .ended, "松手发 ended")
         harness.check(actions.allSatisfy { action in
-            if case .scroll(let delta, _) = action { return delta >= 0 }
+            if case .scroll(let delta, _) = action { return delta <= 0 }
             return false
-        }, "向右平移的位移都为正")
-        harness.check(abs(releaseVelocity - 750) < 1,
-                      "松手速度估计为 750 点/秒",
+        }, "默认反向：向右拖的位移为负")
+        harness.check(abs(releaseVelocity + 750) < 1,
+                      "松手速度估计为 -750 点/秒",
                       "\(releaseVelocity)")
 
         var e = engine()
@@ -1841,7 +1918,7 @@ enum SelfTest {
         let tail = tailFrames.map { $0.delta }
         harness.check(!tail.isEmpty && tailFrames.allSatisfy { $0.axis == .horizontal },
                       "惯性尾巴是水平轴")
-        harness.check(tail.allSatisfy { $0 > 0 }, "惯性尾巴方向与平移一致")
+        harness.check(tail.allSatisfy { $0 < 0 }, "惯性尾巴方向与平移一致（向左）")
         harness.check(zip(tail, tail.dropFirst()).allSatisfy { abs($1) < abs($0) },
                       "惯性尾巴单调递减")
         harness.check(tailFrames.first?.phase == .began, "尾巴首帧 momentum began")
@@ -1916,7 +1993,7 @@ enum SelfTest {
                       "取消已开始的平移会补 ended")
         harness.check(!p.isActive && p.cancel().isEmpty, "取消后状态机复位")
 
-        var r = PanMachine(config: PanConfig(sensitivity: 1.0))
+        var r = PanMachine(config: PanConfig(sensitivity: 1.0, reverse: false))
         _ = r.mouseDown(button: 3, at: point(0), timestamp: 1000)
         _ = r.mouseMoved(to: point(40), timestamp: 1000.04)
         _ = r.mouseMoved(to: point(10), timestamp: 1000.08)
@@ -1925,7 +2002,7 @@ enum SelfTest {
             harness.check(false, "反向移动后能正常松手")
             return
         }
-        harness.check(velocity < 0, "反向移动后松手速度为负（向左）",
+        harness.check(velocity < 0, "基准方向下，反向移动后松手速度为负（向左）",
                       "\(velocity)")
     }
 }
