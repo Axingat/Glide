@@ -24,7 +24,7 @@ codesign -dv "Wheel Inertia.app"
 "Wheel Inertia.app/Contents/MacOS/WheelInertia" --pan-harness
 ```
 
-`--self-test` 只跑纯逻辑（平移状态机、目标策略矩阵、主导轴锁定、两轴惯性、按键捕获、迁移、滚轮零处理），不创建窗口，不需要辅助功能权限。`--pan-harness` 用透明测试窗口里的 `NSScrollView`，把 `PanMachine` 产生的真实水平/垂直事件直接投进去，对「不在末端 / 已到 maxX」做对比，并把光标 warp 到屏幕右缘构造 location 固定、raw delta 非零的拖动；还对比“自由 vs horizontalOnly”的水平带抖动 y 漂移；同样不需要辅助功能权限。
+`--self-test` 只跑纯逻辑（平移状态机、目标策略矩阵、主导轴锁定、两轴惯性、触发键捕获模型、菜单/迁移、滚轮零处理），不创建窗口，不需要辅助功能权限。`--pan-harness` 用透明测试窗口里的 `NSScrollView`，把 `PanMachine` 产生的真实水平/垂直事件直接投进去，对「不在末端 / 已到 maxX」做对比，并把光标 warp 到屏幕右缘构造 location 固定、raw delta 非零的拖动；还对比“自由 vs horizontalOnly”的水平带抖动 y 漂移；同样不需要辅助功能权限。
 
 ## 辅助功能权限
 
@@ -38,38 +38,48 @@ codesign -dv "Wheel Inertia.app"
 ● 启用
   辅助功能授权（未授权，点此请求…）   ← 仅未授权时出现
   滚动速度 ▸  ●1.0× / 0.7× / 1.5×
-  触发键：后退键 ▸  按下任意键或鼠标键…
+  触发键：鼠标右键 ▸
+      鼠标右键        ●（默认）
+      鼠标中键
+      鼠标后退键
+      鼠标前进键
+      自定义…
 ────────
-  恢复默认
-  退出 Wheel Inertia
+  恢复默认 / 退出 Wheel Inertia
 ```
 
 - 「滚动速度」同时缩放拖动位移与松手动量；档位 1.0× / 0.7× / 1.5×，旧值吸附到最近档（2.0→1.5，0.5→0.7）。
 - 轴锁定固定为「按目标」：AX 探测的 horizontalOnly/verticalOnly/both/none/rangeUnknown 逻辑保留，用户不可改。
-- 「触发键」采用按下即发现：点入口后 5 秒内按任意鼠标键或键盘键；鼠标支持 0..31，键盘支持 keyCode+修饰键（含纯修饰键）。
+- 「触发键」前四项固定为鼠标右键/中键/后退/前进；「自定义…」打开捕获窗口，支持鼠标 0..31 与键盘 keyCode+修饰键（含纯修饰键）。
 - 手感参数写死：`rate=0.998/ms`、停止阈值 `0.005pt/ms`、动量封顶 `8000pt/s`、拖动每轴每 tick 10pt，不再暴露菜单。
 - 设置保存在 `UserDefaults`（bundle id `local.wheel-inertia`）。启动时一次性清理旧键 `speedMultiplier/decay/stopThreshold/backButtonNumber/panReverse/maxVelocity`。
 
 ## 触发键
 
-默认是**后退键**（HID button 4），保留默认绑定；旧 `triggerButtonNumber` 直接沿用，旧编号会迁移（旧 3→后退 4）。
+默认是**鼠标右键**（buttonNumber 1）。旧 `triggerButtonNumber` / `panButtonNumber` 直接沿用，0左/1右/2中/3后退/4前进 保持不变。
 
-顶层「触发键：<当前名字> ▸」只有一个入口：
+顶层「触发键：<当前名字> ▸」子菜单固定五项：
 
 ```
-按下任意键或鼠标键…
+鼠标右键        ●（默认）
+鼠标中键
+鼠标后退键
+鼠标前进键
+自定义…
 ```
 
-- 点击后菜单/状态行显示 `请按下鼠标键或键盘键…（5 秒）`；捕获到第一个鼠标键或键盘键立即绑定并恢复。
-- 捕获期间吞掉被捕获的输入；短按不动（<3pt / <250ms）会重放原始鼠标点击或键盘按键。
-- 鼠标命名：左键 / 右键 / 中键 / 后退键 / 前进键 / 自定义键。
+- 前四项点击即绑定，不再枚举设备。
+- 「自定义…」打开交互窗口，显示 `请按下任意鼠标键或键盘键…`；捕获后显示 `已捕获：鼠标后退键` / `已捕获：⌥F13`，下方「确定 / 取消」，Esc 取消。
+- 捕获窗口内不把输入泄漏给其他 App；窗口按钮本身可点击。
+- 短按不动（<3pt / <250ms）会重放原始鼠标点击或键盘按键；右键重放为 rightMouseDown/Up，正常弹出右键菜单。
+- 鼠标命名：鼠标左键 / 鼠标右键 / 鼠标中键 / 鼠标后退键 / 鼠标前进键 / 鼠标自定义键。
 - 键盘命名：F1–F20、Space、Return、Tab、Escape、Home、End、Page Up、Page Down、↑↓←→、A–Z、0–9；修饰键前缀 `⌃⌥⇧⌘`（如 `⌥Space`、`⇧F13`）；纯修饰键显示 `⌃⌥⇧⌘`/`Caps Lock`/`Fn`。
 - 持久化：`triggerKind` + `triggerButtonNumber` / `triggerKeyCode` + `triggerModifiers`。
-- 允许绑到左键/右键，但这会拦截正常点击/拖动；打不开菜单时用终端恢复：
+- 左键只能通过「自定义…」绑定；它会拦截正常点击/拖动，打不开菜单时用终端恢复：
 
 ```sh
 defaults write local.wheel-inertia triggerKind -string mouse
-defaults write local.wheel-inertia triggerButtonNumber -int 4
+defaults write local.wheel-inertia triggerButtonNumber -int 1
 pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'
 open "Wheel Inertia.app"
 ```
@@ -160,7 +170,7 @@ pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'; open "Wheel Inertia.ap
 **先退出 Mos / SmoothScroll / Mac Mouse Fix 等会改写鼠标事件的工具。**
 
 1. 打开一个可横向/纵向滚动的区域（Safari 宽网页/长网页、Preview PDF、Finder）。
-2. 菜单「触发键 ▸ 按下任意键或鼠标键…」，按一下你想用的键。
+2. 菜单「触发键」选固定右键/中键/后退/前进，或用「自定义…」捕获一个键。
 3. 按住该键，向上/下/左/右拖动：
    - 自然滚动开启时方向跟手（向上拖=内容上移/视口下滚；向右拖=内容右移/视口左滚）；
    - 松手后：按目标锁定只沿当前主轴指数减速；none/rangeUnknown 两轴各自减速。
@@ -172,8 +182,9 @@ pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'; open "Wheel Inertia.ap
 
 ## 已知坑
 
-- **绑左右键会影响正常点击/拖动**：所有左/右键按下都会进入平移判定；打不开菜单时按上面把 `triggerKind=mouse`、`triggerButtonNumber=4` 重置。
-- **按下即发现会吞掉捕获输入**：进入捕获后按下的第一个鼠标/键盘输入不会触发它原本的动作。
+- **右键作为触发键**：macOS 的右键走 rightMouseDown/Up/Dragged，本工具单独处理并吞掉拖动；短按会重放右键。
+- **绑左键会影响正常点击/拖动**：左键只能通过「自定义…」绑定，所有左键按下都会进入平移判定；打不开菜单时按上面把 `triggerButtonNumber=1` 重置。
+- **自定义窗口会吞掉捕获输入**：窗口打开期间窗口外的第一个鼠标/键盘输入不会触发它原本的动作。
 - **合成无相位 continuous 事件并非所有 App 都认**：Electron/游戏/远程桌面/部分 Java 应用可能表现异常；这是目标 App 的事件处理差异。
 - **短按判定靠 3 点 / 250 ms**：手抖超过 3 点会被当成平移，长按超过 250 ms 则不会再触发点击重放。
 - **自然滚动是全局设置**：切换后下一次按住平移按键生效，不需要重启 App。
