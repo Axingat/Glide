@@ -2263,8 +2263,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateMenu()
     }
 
-    func setClickDurationForSelfTest(_ value: TimeInterval) {
-        panMachine.config.clickDurationThreshold = value
+    func setClickThresholdsForSelfTest(distance: Double, duration: TimeInterval) {
+        panMachine.config.clickDistanceThreshold = distance
+        panMachine.config.clickDurationThreshold = duration
     }
 
     func resetForSelfTest() {
@@ -5168,7 +5169,7 @@ enum SelfTest {
 
         triggerDelegate.setTriggerBindingForSelfTest(
             TriggerBinding(kind: .key, buttonNumber: 4, keyCode: 99, modifiers: 2))
-        triggerDelegate.setClickDurationForSelfTest(1.0)
+        triggerDelegate.setClickThresholdsForSelfTest(distance: 1000, duration: 1000)
         let replayBefore = triggerDelegate.replayCountForSelfTest
         let shortDown = CGEvent(keyboardEventSource: nil, virtualKey: 99, keyDown: true)!
         shortDown.flags = .maskAlternate
