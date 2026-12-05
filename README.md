@@ -20,10 +20,9 @@ open "Wheel Inertia.app"
 plutil -lint Info.plist
 codesign -dv "Wheel Inertia.app"
 "Wheel Inertia.app/Contents/MacOS/WheelInertia" --self-test
-"Wheel Inertia.app/Contents/MacOS/WheelInertia" --pan-harness
 ```
 
-`--self-test` 只跑纯逻辑（平移状态机、两轴惯性、按键捕获、迁移、滚轮零处理、NSScrollView 复现台），不创建窗口，不需要辅助功能权限。`--pan-harness` 单独打印复现台的位移数。
+`--self-test` 只跑纯逻辑（平移状态机、两轴惯性、按键捕获、迁移、滚轮零处理），不创建窗口，不需要辅助功能权限。
 
 ## 首次授权
 
@@ -90,7 +89,7 @@ defaults write local.wheel-inertia panButtonNumber -int 3
 
 - 按住平移按键 + 上下/左右拖动：水平与垂直各生成连续滚动事件。
 - 方向读全局 `com.apple.swipescrolldirection`（1 = 自然；缺键按自然=1）：
-  - 自然滚动：向上拖 = 视口向下滚（触控板双指上推同向），向右拖 = 视口向右滚（`documentVisibleRect.x` 增大）。
+  - 自然滚动：向上拖 = 触控板双指上推同方向，向右拖 = 内容跟着手走（视口向左滚）。
   - 关闭自然滚动：两轴自动反过来。
   - 「平移方向反转」再整体反相，覆盖两轴，默认关。
 - 每次按下平移按键时会重新读取自然滚动设置；在系统设置里切换后，下一次按住即生效。
@@ -118,7 +117,7 @@ defaults write local.wheel-inertia panButtonNumber -int 3
 1. 打开一个可横向/纵向滚动的区域（Safari 宽网页/长网页、Preview PDF、Finder）。
 2. 菜单「平移按键 > 学习/捕获」，按一下你想用的键（例如后退键）。
 3. 按住该键，向上/下/左/右拖动：
-   - 自然滚动开启时：向上拖=视口下滚，向右拖=视口向右滚（`documentVisibleRect.x` 增大）；
+   - 自然滚动开启时方向跟手（向上拖=内容上移/视口下滚；向右拖=内容右移/视口左滚）；
    - 松手后两轴各自指数减速，哪轴有速度滑哪轴。
 4. 在系统设置切换「自然滚动」，再按住拖动：方向应自动反过来。
 5. 打开「平移方向反转」：两轴方向同时反过来；再关掉恢复。
