@@ -2,7 +2,7 @@
 # 完整命令：brew install --cask --no-quarantine glide
 cask "glide" do
   version "1.1"
-  sha256 "0b232d0f7b1e85870a480dbd45338b0fc00dc977d7b85c4f835a5209b17a4d39"
+  sha256 "f7fbf3af0bef218abb486c5753a12ede343389ce74f229287865ff9d94f638a9"
 
   url "https://github.com/Axingat/Glide/releases/download/v#{version}/Glide-#{version}.zip"
   name "Glide"
