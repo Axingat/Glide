@@ -8,6 +8,7 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import QuartzCore
 
 // MARK: - 物理模型（无 GUI、无权限，可直接自检）
 
@@ -23,37 +24,40 @@ enum GesturePhase: Int64 {
     case ended = 4
 }
 
-/// 惯性参数。速度单位统一为「点/秒」，时间单位秒。
+/// UIScrollView 语义的惯性参数。
+/// 速度单位 pt/ms；decelerationRate 是每毫秒速度保留比例。
 struct InertiaConfig {
-    var speedMultiplier: Double
-    var decay: Double
-    var stopThreshold: Double
-    var frameInterval: Double
+    var decelerationRate: Double   // 0.998 标准 / 0.990 快速，单位 1/ms
+    var sensitivity: Double        // 每个滚轮格注入多少 pt/ms
+    var maxVelocity: Double        // pt/ms 上限
+    var stopThreshold: Double      // pt/ms 停止阈值
 
-    static let speedRange = 0.5...3.0
-    static let decayRange = 0.85...0.98
-    static let thresholdRange = 1.0...200.0
+    static let standardRate = 0.998
+    static let fastRate = 0.990
+    static let sensitivityRange = 0.05...2.0
+    static let maxVelocityRange = 1.0...20.0
+    static let stopThresholdRange = 0.001...0.05
 
-    init(speedMultiplier: Double = 1.0,
-         decay: Double = 0.94,
-         stopThreshold: Double = 10.0,
-         frameInterval: Double = 1.0 / 120.0) {
-        self.speedMultiplier = speedMultiplier
-        self.decay = decay
+    init(decelerationRate: Double = Self.standardRate,
+         sensitivity: Double = 0.5,
+         maxVelocity: Double = 8.0,
+         stopThreshold: Double = 0.005) {
+        self.decelerationRate = decelerationRate
+        self.sensitivity = sensitivity
+        self.maxVelocity = maxVelocity
         self.stopThreshold = stopThreshold
-        self.frameInterval = frameInterval
     }
 
     /// 防御性收敛，菜单和 UserDefaults 的任何值都不会把物理弄坏。
     func sanitized() -> InertiaConfig {
         var c = self
-        c.speedMultiplier = min(max(c.speedMultiplier, Self.speedRange.lowerBound),
-                                Self.speedRange.upperBound)
-        c.decay = min(max(c.decay, Self.decayRange.lowerBound),
-                      Self.decayRange.upperBound)
-        c.stopThreshold = min(max(c.stopThreshold, Self.thresholdRange.lowerBound),
-                              Self.thresholdRange.upperBound)
-        c.frameInterval = min(max(c.frameInterval, 1.0 / 1000.0), 0.1)
+        c.decelerationRate = min(max(c.decelerationRate, 0.98), 0.9999)
+        c.sensitivity = min(max(c.sensitivity, Self.sensitivityRange.lowerBound),
+                            Self.sensitivityRange.upperBound)
+        c.maxVelocity = min(max(c.maxVelocity, Self.maxVelocityRange.lowerBound),
+                            Self.maxVelocityRange.upperBound)
+        c.stopThreshold = min(max(c.stopThreshold, Self.stopThresholdRange.lowerBound),
+                              Self.stopThresholdRange.upperBound)
         return c
     }
 }
@@ -73,62 +77,51 @@ struct InertiaFrame {
 }
 
 /// 纯逻辑积分器：不碰 CGEvent、不碰 Timer，自检直接驱动它。
+/// 物理：v 单位 pt/ms，v(t) = v0 * rate^t；位移用指数积分闭式：
+/// Δ = v * (rate^dt - 1) / ln(rate)。
 struct InertiaEngine {
-    /// 一个「滚轮格」在 1× 速度下对应的初始速度（点/秒）。
-    static let impulsePerUnit: Double = 500.0
-    /// 连续同向滚轮事件在这个间隔内会叠加冲量（像真的甩了一下）。
-    static let continuationWindow: TimeInterval = 0.14
-    /// 速度硬上限，避免疯狂滚轮把事件量顶爆。
-    static let maxVelocity: Double = 4000.0
-
     enum PhysicalOutcome {
         case ignored
         case started
         case continued
-        case restarted   // 原来有惯性，但方向变了或间隔太久：需要先发 ended
+        case restarted   // 原来有惯性，但方向变了或切轴：需要先发 ended
     }
 
     var config: InertiaConfig
-    private(set) var velocity: Double = 0
+    private(set) var velocity: Double = 0      // pt/ms
     private(set) var active = false
     private(set) var axis: ScrollAxis = .vertical
     private(set) var frameIndex = 0
-    private(set) var lastPhysicalTimestamp: TimeInterval?
+    private(set) var lastStepTime: TimeInterval?
 
     init(config: InertiaConfig) {
         self.config = config.sanitized()
     }
 
-    /// 物理滚轮事件：取方向、量级、时间戳，立即接管当前惯性。
+    /// 物理滚轮事件：每格注入速度冲量；同向累加，反向直接接管。
     mutating func physical(deltaUnits: Double, timestamp: TimeInterval) -> PhysicalOutcome {
         guard deltaUnits.isFinite, deltaUnits != 0 else { return .ignored }
 
-        let direction: Double = deltaUnits > 0 ? 1 : -1
-        let magnitude = min(abs(deltaUnits) * Self.impulsePerUnit * config.speedMultiplier,
-                            Self.maxVelocity)
+        let impulse = deltaUnits * config.sensitivity
+        let newDirection: Double = impulse > 0 ? 1 : -1
+        let oldDirection: Double = velocity > 0 ? 1 : (velocity < 0 ? -1 : 0)
         let wasActive = active
-        let sameDirection = wasActive && axis == .vertical &&
-            (velocity > 0 ? 1.0 : -1.0) == direction
-        let gap: TimeInterval
-        if let last = lastPhysicalTimestamp {
-            gap = timestamp - last
-        } else {
-            gap = .infinity
-        }
-        let continuing = sameDirection && gap >= 0 && gap <= Self.continuationWindow
+        let axisMismatch = wasActive && axis != .vertical
+        let reversed = wasActive && oldDirection != 0 && oldDirection != newDirection
 
-        if continuing {
-            velocity = direction * min(abs(velocity) + magnitude, Self.maxVelocity)
+        let outcome: PhysicalOutcome
+        if wasActive && !axisMismatch && !reversed {
+            velocity = clamp(velocity + impulse)
+            outcome = .continued
         } else {
-            velocity = direction * magnitude
+            velocity = clamp(impulse)
             axis = .vertical
             frameIndex = 0
+            outcome = wasActive ? .restarted : .started
         }
-        lastPhysicalTimestamp = timestamp
-        active = true
-
-        if continuing { return .continued }
-        return wasActive ? .restarted : .started
+        lastStepTime = timestamp
+        active = abs(velocity) >= config.stopThreshold
+        return outcome
     }
 
     /// 用外部速度直接启动惯性（用于侧键平移松手时接尾巴）。
@@ -140,28 +133,56 @@ struct InertiaEngine {
         guard newVelocity.isFinite,
               abs(newVelocity) >= config.stopThreshold else { return false }
         axis = newAxis
-        velocity = min(max(newVelocity, -Self.maxVelocity), Self.maxVelocity)
+        velocity = clamp(newVelocity)
         active = true
         frameIndex = 0
-        lastPhysicalTimestamp = timestamp
+        lastStepTime = timestamp
         return true
     }
 
-    /// 推进一帧。调用方按 config.frameInterval 驱动。
-    mutating func step() -> InertiaFrame? {
+    /// 推进一帧。dt 用真实时间（秒），内部换成毫秒；不假设固定帧率。
+    /// 若这一帧跨过停止阈值，位移只积分到阈值时刻，保证不同帧率总位移一致。
+    mutating func step(now: TimeInterval) -> InertiaFrame? {
         guard active else { return nil }
+        guard let last = lastStepTime else {
+            lastStepTime = now
+            return nil
+        }
+        let dtMs = (now - last) * 1000.0
+        guard dtMs > 0 else { return nil }
+        lastStepTime = now
 
-        let delta = velocity * config.frameInterval
         let phase: MomentumPhase = frameIndex == 0 ? .began : .changed
         frameIndex += 1
 
-        velocity *= config.decay
-        if abs(velocity) < config.stopThreshold {
+        let v0 = velocity
+        let absV0 = abs(v0)
+        let stopSpeed = config.stopThreshold
+        let logRate = log(config.decelerationRate)
+
+        var delta: Double = 0
+        var isFinal = false
+
+        if absV0 <= stopSpeed {
             velocity = 0
             active = false
-            return InertiaFrame(delta: delta, axis: axis, phase: phase, isFinal: true)
+            isFinal = true
+        } else {
+            let factor = exp(logRate * dtMs)
+            if absV0 * factor < stopSpeed {
+                // 在 dt 内到达阈值：积分到精确停止时刻，不把多余时间算进去。
+                let factorStop = stopSpeed / absV0
+                delta = v0 * (factorStop - 1) / logRate
+                velocity = 0
+                active = false
+                isFinal = true
+            } else {
+                delta = v0 * (factor - 1) / logRate
+                velocity = v0 * factor
+            }
         }
-        return InertiaFrame(delta: delta, axis: axis, phase: phase, isFinal: false)
+
+        return InertiaFrame(delta: delta, axis: axis, phase: phase, isFinal: isFinal)
     }
 
     /// 立即取消。返回取消前是否真的有惯性在跑。
@@ -171,8 +192,12 @@ struct InertiaEngine {
         velocity = 0
         active = false
         frameIndex = 0
-        lastPhysicalTimestamp = nil
+        lastStepTime = nil
         return wasActive
+    }
+
+    private func clamp(_ value: Double) -> Double {
+        min(max(value, -config.maxVelocity), config.maxVelocity)
     }
 
     /// 物理鼠标事件 delta → 统一的「滚轮格」量级。
@@ -182,6 +207,17 @@ struct InertiaEngine {
         if pointDelta != 0 { return Double(pointDelta) / 10.0 }
         if abs(fixedDelta) > 0.0001 { return fixedDelta }
         return 0
+    }
+
+    /// 解析式总滑行距离（到停止阈值）与时长，供自检/文档核对。
+    static func analyticStopDistance(v0: Double, config: InertiaConfig) -> Double {
+        let sign: Double = v0 >= 0 ? 1 : -1
+        return (sign * config.stopThreshold - v0) / log(config.decelerationRate)
+    }
+
+    static func analyticStopTimeMs(v0: Double, config: InertiaConfig) -> Double {
+        guard v0 != 0 else { return 0 }
+        return log(config.stopThreshold / abs(v0)) / log(config.decelerationRate)
     }
 }
 
@@ -209,7 +245,7 @@ struct PanConfig {
          clickDurationThreshold: TimeInterval = 0.25,
          releaseVelocityThreshold: Double = 40.0,
          velocityWindow: TimeInterval = 0.08,
-         maxVelocity: Double = 4000.0) {
+         maxVelocity: Double = 8000.0) {
         self.enabled = enabled
         self.backButtonNumber = backButtonNumber
         self.sensitivity = sensitivity
@@ -477,17 +513,22 @@ enum SyntheticScroll {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private enum Key {
         static let enabled = "enabled"
-        static let speed = "speedMultiplier"
-        static let decay = "decay"
-        static let threshold = "stopThreshold"
+        static let rate = "decelerationRate"
+        static let sensitivity = "wheelSensitivity"
+        static let maxVelocity = "maxVelocity"
+        static let stopSpeed = "stopSpeed"          // pt/s，便于人读
         static let panSensitivity = "panSensitivity"
         static let panReverse = "panReverse"
         static let backButton = "backButtonNumber"
     }
 
-    private static let speedChoices: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0]
-    private static let decayChoices: [Double] = [0.85, 0.88, 0.90, 0.92, 0.94, 0.96, 0.98]
-    private static let thresholdChoices: [Double] = [1, 5, 10, 20, 50, 100]
+    private static let rateChoices: [(rate: Double, label: String)] = [
+        (InertiaConfig.standardRate, "标准（0.998 /ms）"),
+        (InertiaConfig.fastRate, "快速（0.990 /ms）"),
+    ]
+    private static let sensitivityChoices: [Double] = [0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0]
+    private static let maxVelocityChoices: [Double] = [2, 4, 6, 8, 12, 16]
+    private static let stopSpeedChoices: [Double] = [1, 3, 5, 10, 20, 50]   // pt/s
     private static let panSensitivityChoices: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0]
     private static let backButtonChoices: [Int64] = [3, 4, 8]
 
@@ -496,9 +537,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var panMachine = PanMachine(config: PanConfig())
 
     private var enabled = true
-    private var speed = 1.0
-    private var decay = 0.94
-    private var threshold = 10.0
+    private var decelerationRate = InertiaConfig.standardRate
+    private var wheelSensitivity = 0.5
+    private var maxVelocity = 8.0
+    private var stopSpeed = 5.0                    // pt/s
     private var panSensitivity = 1.25
     private var panReverse = false
     private var backButtonNumber: Int64 = 3
@@ -520,8 +562,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var menu: NSMenu!
     private var statusMenuItem: NSMenuItem!
     private var toggleMenuItem: NSMenuItem!
-    private var speedMenu: NSMenu!
-    private var decayMenu: NSMenu!
+    private var rateMenu: NSMenu!
+    private var sensitivityMenu: NSMenu!
+    private var maxVelocityMenu: NSMenu!
     private var thresholdMenu: NSMenu!
     private var backButtonMenu: NSMenu!
     private var panSensitivityMenu: NSMenu!
@@ -532,9 +575,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         defaults.register(defaults: [
             Key.enabled: true,
-            Key.speed: 1.0,
-            Key.decay: 0.94,
-            Key.threshold: 10.0,
+            Key.rate: InertiaConfig.standardRate,
+            Key.sensitivity: 0.5,
+            Key.maxVelocity: 8.0,
+            Key.stopSpeed: 5.0,
             Key.panSensitivity: 1.25,
             Key.panReverse: false,
             Key.backButton: 3,
@@ -556,13 +600,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func loadSettings() {
         enabled = defaults.bool(forKey: Key.enabled)
         let config = InertiaConfig(
-            speedMultiplier: defaults.double(forKey: Key.speed),
-            decay: defaults.double(forKey: Key.decay),
-            stopThreshold: defaults.double(forKey: Key.threshold)
+            decelerationRate: defaults.double(forKey: Key.rate),
+            sensitivity: defaults.double(forKey: Key.sensitivity),
+            maxVelocity: defaults.double(forKey: Key.maxVelocity),
+            stopThreshold: defaults.double(forKey: Key.stopSpeed) / 1000.0
         ).sanitized()
-        speed = config.speedMultiplier
-        decay = config.decay
-        threshold = config.stopThreshold
+        decelerationRate = config.decelerationRate
+        wheelSensitivity = config.sensitivity
+        maxVelocity = config.maxVelocity
+        stopSpeed = config.stopThreshold * 1000.0
         engine.config = config
 
         let pan = PanConfig(
@@ -579,19 +625,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func persistSettings() {
         defaults.set(enabled, forKey: Key.enabled)
-        defaults.set(speed, forKey: Key.speed)
-        defaults.set(decay, forKey: Key.decay)
-        defaults.set(threshold, forKey: Key.threshold)
+        defaults.set(decelerationRate, forKey: Key.rate)
+        defaults.set(wheelSensitivity, forKey: Key.sensitivity)
+        defaults.set(maxVelocity, forKey: Key.maxVelocity)
+        defaults.set(stopSpeed, forKey: Key.stopSpeed)
         defaults.set(panSensitivity, forKey: Key.panSensitivity)
         defaults.set(panReverse, forKey: Key.panReverse)
         defaults.set(Int(backButtonNumber), forKey: Key.backButton)
     }
 
     private func applyConfig() {
-        engine.config = InertiaConfig(speedMultiplier: speed,
-                                      decay: decay,
-                                      stopThreshold: threshold,
-                                      frameInterval: engine.config.frameInterval)
+        engine.config = InertiaConfig(
+            decelerationRate: decelerationRate,
+            sensitivity: wheelSensitivity,
+            maxVelocity: maxVelocity,
+            stopThreshold: stopSpeed / 1000.0
+        ).sanitized()
         panMachine.config = PanConfig(
             enabled: enabled,
             backButtonNumber: backButtonNumber,
@@ -638,30 +687,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(toggleMenuItem)
         menu.addItem(.separator())
 
-        let speedRoot = NSMenuItem(title: "速度倍率", action: nil, keyEquivalent: "")
-        speedMenu = NSMenu(title: "速度倍率")
-        for value in Self.speedChoices {
-            speedMenu.addItem(choice(title: String(format: "%.2f×", value),
-                                     action: #selector(pickSpeed(_:)),
-                                     value: value))
+        let rateRoot = NSMenuItem(title: "手感预设", action: nil, keyEquivalent: "")
+        rateMenu = NSMenu(title: "手感预设")
+        for item in Self.rateChoices {
+            rateMenu.addItem(choice(title: item.label,
+                                    action: #selector(pickRate(_:)),
+                                    value: item.rate))
         }
-        speedRoot.submenu = speedMenu
-        menu.addItem(speedRoot)
+        rateRoot.submenu = rateMenu
+        menu.addItem(rateRoot)
 
-        let decayRoot = NSMenuItem(title: "衰减（每帧）", action: nil, keyEquivalent: "")
-        decayMenu = NSMenu(title: "衰减")
-        for value in Self.decayChoices {
-            decayMenu.addItem(choice(title: String(format: "%.2f", value),
-                                     action: #selector(pickDecay(_:)),
-                                     value: value))
+        let sensitivityRoot = NSMenuItem(title: "灵敏度（每格）", action: nil, keyEquivalent: "")
+        sensitivityMenu = NSMenu(title: "灵敏度")
+        for value in Self.sensitivityChoices {
+            sensitivityMenu.addItem(choice(title: String(format: "%.2f pt/ms / 格", value),
+                                           action: #selector(pickSensitivity(_:)),
+                                           value: value))
         }
-        decayRoot.submenu = decayMenu
-        menu.addItem(decayRoot)
+        sensitivityRoot.submenu = sensitivityMenu
+        menu.addItem(sensitivityRoot)
+
+        let maxRoot = NSMenuItem(title: "最大速度", action: nil, keyEquivalent: "")
+        maxVelocityMenu = NSMenu(title: "最大速度")
+        for value in Self.maxVelocityChoices {
+            maxVelocityMenu.addItem(choice(title: String(format: "%.0f pt/ms", value),
+                                           action: #selector(pickMaxVelocity(_:)),
+                                           value: value))
+        }
+        maxRoot.submenu = maxVelocityMenu
+        menu.addItem(maxRoot)
 
         let thresholdRoot = NSMenuItem(title: "停止阈值", action: nil, keyEquivalent: "")
         thresholdMenu = NSMenu(title: "停止阈值")
-        for value in Self.thresholdChoices {
-            thresholdMenu.addItem(choice(title: String(format: "%.0f 点/秒", value),
+        for value in Self.stopSpeedChoices {
+            thresholdMenu.addItem(choice(title: String(format: "%.0f pt/s", value),
                                          action: #selector(pickThreshold(_:)),
                                          value: value))
         }
@@ -748,7 +807,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             statusMenuItem.title = "⏸ 已停用（不拦截任何事件）"
             statusMenuItem.isEnabled = false
             statusMenuItem.action = nil
-            tooltip = "Wheel Inertia — 惯性滚动已停用"
+            tooltip = "Wheel Inertia — 惯性/横滚已停用"
         } else if tap == nil {
             statusMenuItem.title = "⚠️ 事件监听未启动 — 点此重试"
             statusMenuItem.isEnabled = true
@@ -759,13 +818,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             statusMenuItem.title = "✅ 辅助功能已授权"
             statusMenuItem.isEnabled = false
             statusMenuItem.action = nil
-            tooltip = "Wheel Inertia — 惯性滚动已启用"
+            tooltip = "Wheel Inertia — 惯性/横滚已启用"
         }
 
         toggleMenuItem.state = enabled ? .on : .off
-        mark(speedMenu, value: speed)
-        mark(decayMenu, value: decay)
-        mark(thresholdMenu, value: threshold)
+        mark(rateMenu, value: decelerationRate)
+        mark(sensitivityMenu, value: wheelSensitivity)
+        mark(maxVelocityMenu, value: maxVelocity)
+        mark(thresholdMenu, value: stopSpeed)
         mark(panSensitivityMenu, value: panSensitivity)
         markInt(backButtonMenu, value: backButtonNumber)
         panReverseItem.state = panReverse ? .on : .off
@@ -806,17 +866,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func pickSpeed(_ sender: NSMenuItem) {
+    @objc private func pickRate(_ sender: NSMenuItem) {
         guard let value = (sender.representedObject as? NSNumber)?.doubleValue else { return }
-        speed = value
+        decelerationRate = value
         applyConfig()
         persistSettings()
         updateMenu()
     }
 
-    @objc private func pickDecay(_ sender: NSMenuItem) {
+    @objc private func pickSensitivity(_ sender: NSMenuItem) {
         guard let value = (sender.representedObject as? NSNumber)?.doubleValue else { return }
-        decay = value
+        wheelSensitivity = value
+        applyConfig()
+        persistSettings()
+        updateMenu()
+    }
+
+    @objc private func pickMaxVelocity(_ sender: NSMenuItem) {
+        guard let value = (sender.representedObject as? NSNumber)?.doubleValue else { return }
+        maxVelocity = value
         applyConfig()
         persistSettings()
         updateMenu()
@@ -824,7 +892,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func pickThreshold(_ sender: NSMenuItem) {
         guard let value = (sender.representedObject as? NSNumber)?.doubleValue else { return }
-        threshold = value
+        stopSpeed = value
         applyConfig()
         persistSettings()
         updateMenu()
@@ -857,9 +925,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func restoreDefaults() {
         cancelPan()
         enabled = true
-        speed = 1.0
-        decay = 0.94
-        threshold = 10.0
+        decelerationRate = InertiaConfig.standardRate
+        wheelSensitivity = 0.5
+        maxVelocity = 8.0
+        stopSpeed = 5.0
         panSensitivity = 1.25
         panReverse = false
         backButtonNumber = 3
@@ -978,6 +1047,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: 事件回调入口
 
+    /// CGEvent 时间戳正常是「开机后的纳秒」；0/异常值时退回 CACurrentMediaTime，
+    /// 避免第一帧 dt 巨大导致惯性瞬间停住。
+    private func eventTime(_ event: CGEvent) -> TimeInterval {
+        let stamp = Double(event.timestamp) / 1_000_000_000.0
+        let now = CACurrentMediaTime()
+        guard stamp > 0, abs(stamp - now) <= 5.0 else { return now }
+        return stamp
+    }
+
     func handle(event: CGEvent) -> Unmanaged<CGEvent>? {
         // 自己合成的事件（含重放的后退点击）：原样放行，绝不二次处理，避免自激循环。
         if SyntheticScroll.isMine(event) {
@@ -1014,7 +1092,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         guard units != 0 else { return Unmanaged.passUnretained(event) }
 
-        let timestamp = Double(event.timestamp) / 1_000_000_000.0
+        let timestamp = eventTime(event)
         let wasInertiaActive = engine.active
         let previousAxis = engine.axis
         switch engine.physical(deltaUnits: units, timestamp: timestamp) {
@@ -1039,7 +1117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let button = event.getIntegerValueField(.mouseEventButtonNumber)
         let point = event.location
-        let timestamp = Double(event.timestamp) / 1_000_000_000.0
+        let timestamp = eventTime(event)
 
         // 重放点击刚发出时，即使系统丢掉标记也强制放行，避免“吞掉→再重放”的死循环。
         let isButtonEvent = event.type == .otherMouseDown ||
@@ -1088,7 +1166,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .finish(let actions, let releaseVelocity):
                 postPanActions(actions)
                 if abs(releaseVelocity) >= panMachine.config.releaseVelocityThreshold,
-                   engine.start(velocity: releaseVelocity,
+                   engine.start(velocity: releaseVelocity / 1000.0,
                                 axis: .horizontal,
                                 timestamp: timestamp) {
                     pixelRemainder = 0
@@ -1121,7 +1199,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func startStepTimer() {
         guard stepTimer == nil, engine.active else { return }
-        let timer = Timer(timeInterval: engine.config.frameInterval, repeats: true) { [weak self] _ in
+        // 定时器只决定发事件的节奏；物理 dt 用真实时间，60/120/240Hz 轨迹一致。
+        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
             self?.stepTimerFired()
         }
         timer.tolerance = 0.001
@@ -1135,8 +1214,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func stepTimerFired() {
-        guard let frame = engine.step() else {
-            stopStepTimer()
+        guard let frame = engine.step(now: CACurrentMediaTime()) else {
+            if !engine.active { stopStepTimer() }
             return
         }
 
@@ -1344,26 +1423,63 @@ enum SelfTest {
         }
     }
 
-    private static let dt = 1.0 / 120.0
-    private static let decay = 0.94
-    private static let threshold = 10.0
+    private static let standardRate = InertiaConfig.standardRate
+    private static let fastRate = InertiaConfig.fastRate
 
-    private static func engine(speed: Double = 1.0,
-                               decay: Double = Self.decay,
-                               threshold: Double = Self.threshold) -> InertiaEngine {
-        InertiaEngine(config: InertiaConfig(speedMultiplier: speed,
-                                            decay: decay,
-                                            stopThreshold: threshold,
-                                            frameInterval: dt))
+    private static func engine(rate: Double = standardRate,
+                               sensitivity: Double = 0.5,
+                               maxVelocity: Double = 8.0,
+                               stop: Double = 0.005) -> InertiaEngine {
+        InertiaEngine(config: InertiaConfig(decelerationRate: rate,
+                                            sensitivity: sensitivity,
+                                            maxVelocity: maxVelocity,
+                                            stopThreshold: stop))
+    }
+
+    private static func runFrames(_ engine: inout InertiaEngine,
+                                  start: TimeInterval,
+                                  frameCount: Int,
+                                  dtMs: Double) -> [InertiaFrame] {
+        var t = start
+        var frames: [InertiaFrame] = []
+        for _ in 0..<frameCount {
+            t += dtMs / 1000.0
+            if let frame = engine.step(now: t) {
+                frames.append(frame)
+            }
+            if !engine.active { break }
+        }
+        return frames
+    }
+
+    private static func runUntilStop(_ engine: inout InertiaEngine,
+                                     start: TimeInterval,
+                                     dtMs: Double) -> [InertiaFrame] {
+        var t = start
+        var frames: [InertiaFrame] = []
+        var guardCount = 0
+        while engine.active && guardCount < 200_000 {
+            t += dtMs / 1000.0
+            guardCount += 1
+            if let frame = engine.step(now: t) {
+                frames.append(frame)
+            }
+        }
+        return frames
+    }
+
+    private static func analyticDistance(v0: Double, rate: Double, durationMs: Double) -> Double {
+        v0 * (pow(rate, durationMs) - 1) / log(rate)
     }
 
     static func run() -> Bool {
         var harness = Harness()
         print("Wheel Inertia self-test")
 
-        testPhysics(&harness)
-        testInterruptions(&harness)
-        testMultiplierLinear(&harness)
+        testFrameRateInvariance(&harness)
+        testPhysicsStop(&harness)
+        testImpulseAndReverse(&harness)
+        testPresetDecay(&harness)
         testWheelUnits(&harness)
         testSyntheticEvent(&harness)
         testPanDirectionAndSensitivity(&harness)
@@ -1372,6 +1488,7 @@ enum SelfTest {
         testPanLongHold(&harness)
         testPanGating(&harness)
         testPanCancelAndReverse(&harness)
+        printGlideTable()
 
         let total = harness.passed + harness.failures
         print("")
@@ -1383,112 +1500,191 @@ enum SelfTest {
         return harness.failures == 0
     }
 
-    private static func testPhysics(_ harness: inout Harness) {
-        print("\n[1] 积分序列 / 解析总位移 / 阈值停止")
-        var e = engine()
-        let outcome = e.physical(deltaUnits: 1, timestamp: 1000)
-        harness.check(outcome == .started, "单个滚轮格启动惯性")
-        let v0 = e.velocity
-        harness.check(v0 > 0, "初速方向正确", "v0=\(v0)")
+    private static func testFrameRateInvariance(_ harness: inout Harness) {
+        print("\n[1] 闭式积分 / 60-120-240Hz 总位移一致")
+        let v0 = 2.0
+        let durationMs = 300.0
+        let analytic = analyticDistance(v0: v0, rate: standardRate, durationMs: durationMs)
+        var totals: [Double] = []
 
-        var deltas: [Double] = []
-        var phases: [MomentumPhase] = []
-        var allVertical = true
-        while let frame = e.step() {
-            deltas.append(frame.delta)
-            phases.append(frame.phase)
-            allVertical = allVertical && frame.axis == .vertical
+        for hz in [60, 120, 240] {
+            var e = engine()
+            _ = e.start(velocity: v0, axis: .vertical, timestamp: 0)
+            let dtMs = 1000.0 / Double(hz)
+            let frameCount = Int(round(Double(hz) * durationMs / 1000.0))
+            let frames = runFrames(&e, start: 0, frameCount: frameCount, dtMs: dtMs)
+            let total = frames.reduce(0) { $0 + $1.delta }
+            totals.append(total)
+            let rel = abs(total - analytic) / abs(analytic)
+            harness.check(rel < 0.005,
+                          "\(hz)Hz 300ms 总位移误差 < 0.5%",
+                          String(format: "rel=%.3e", rel))
+            print(String(format: "     %dHz: %.6f pt", hz, total))
         }
+        let spread = (totals.max()! - totals.min()!) / totals[0]
+        harness.check(spread < 0.005, "三档帧率总位移相对差 < 0.5%",
+                      String(format: "spread=%.3e", spread))
 
-        harness.check(!deltas.isEmpty, "产出了惯性帧")
-        harness.check(allVertical, "垂直惯性帧的 axis 都是 vertical")
-        harness.check(phases.first == .began, "首帧 momentum phase = began")
-        harness.check(phases.dropFirst().allSatisfy { $0 == .changed },
-                      "后续帧 momentum phase = changed")
-        harness.check(zip(deltas, deltas.dropFirst()).allSatisfy { abs($1) < abs($0) },
-                      "每帧位移单调递减")
-
-        let n = Double(deltas.count)
-        let analytic = v0 * dt * (1 - pow(decay, n)) / (1 - decay)
-        let total = deltas.reduce(0, +)
-        let error = abs(total - analytic)
-        harness.check(error <= 1e-9 * max(1, abs(analytic)),
-                      "总位移与解析式一致",
-                      "sum=\(total) analytic=\(analytic) err=\(error)")
-
-        let lastPreStopSpeed = v0 * pow(decay, n - 1)
-        harness.check(lastPreStopSpeed * decay < threshold,
-                      "速度降到阈值以下才停止",
-                      "last=\(lastPreStopSpeed * decay) threshold=\(threshold)")
-        harness.check(!e.active, "停止后 active = false")
-        harness.check(e.step() == nil, "停止后不再产出帧")
-
-        print(String(format: "     v0=%.1f 点/秒, %d 帧, 总位移=%.2f 点", v0, deltas.count, total))
-
-        // 阈值越高，跑得越短。
-        var high = engine(threshold: 100)
-        _ = high.physical(deltaUnits: 1, timestamp: 1000)
-        var highFrames = 0
-        while high.step() != nil { highFrames += 1 }
-        harness.check(highFrames < deltas.count, "提高阈值会提前停止",
-                      "\(highFrames) < \(deltas.count)")
+        let config = InertiaConfig()
+        let expectedStop = InertiaEngine.analyticStopDistance(v0: v0, config: config)
+        var stopTotals: [Double] = []
+        for hz in [60, 120, 240] {
+            var e = engine()
+            _ = e.start(velocity: v0, axis: .vertical, timestamp: 0)
+            let frames = runUntilStop(&e, start: 0, dtMs: 1000.0 / Double(hz))
+            let total = frames.reduce(0) { $0 + $1.delta }
+            stopTotals.append(total)
+            let rel = abs(total - expectedStop) / expectedStop
+            harness.check(rel < 0.005,
+                          "\(hz)Hz 到停止总位移与解析式一致",
+                          String(format: "total=%.4f expected=%.4f rel=%.3e",
+                                 total, expectedStop, rel))
+        }
+        let stopSpread = (stopTotals.max()! - stopTotals.min()!) / stopTotals[0]
+        harness.check(stopSpread < 0.005, "三档帧率完整滑行总位移一致",
+                      String(format: "spread=%.3e", stopSpread))
+        print(String(format: "     标准档 v0=2 总滑行 %.1f pt", expectedStop))
     }
 
-    private static func testInterruptions(_ harness: inout Harness) {
-        print("\n[2] 同向续上 / 反向换向 / 间隔重置")
-
+    private static func testPhysicsStop(_ harness: inout Harness) {
+        print("\n[2] 单格轨迹 / 单调递减 / 阈值停止")
         var e = engine()
-        _ = e.physical(deltaUnits: 1, timestamp: 1000)
-        for _ in 0..<4 { _ = e.step() }
-        let before = e.velocity
-        let same = e.physical(deltaUnits: 1, timestamp: 1000.03)
-        harness.check(same == .continued, "同向且间隔内的新事件 = continued")
-        harness.check(e.velocity > before, "同向事件叠加冲量",
-                      "\(before) -> \(e.velocity)")
+        let outcome = e.physical(deltaUnits: 1, timestamp: 0)
+        harness.check(outcome == .started, "单个滚轮格启动惯性")
+        let v0 = e.velocity
+        harness.check(abs(v0 - 0.5) < 1e-12, "灵敏度 0.5 → 初速 0.5 pt/ms", "\(v0)")
 
-        let reverse = e.physical(deltaUnits: -2, timestamp: 1000.06)
-        harness.check(reverse == .restarted, "反向事件 = restarted")
-        harness.check(e.velocity < 0, "反向事件立即改变速度方向")
-        let next = e.step()
-        harness.check(next != nil && next!.delta < 0, "反向后的下一帧位移为负")
+        let dtMs = 1000.0 / 120.0
+        let frames = runUntilStop(&e, start: 0, dtMs: dtMs)
+        let total = frames.reduce(0) { $0 + $1.delta }
+        harness.check(!frames.isEmpty, "产出了惯性帧")
+        harness.check(frames.first?.phase == .began, "首帧 momentum phase = began")
+        harness.check(frames.dropFirst().allSatisfy { $0.phase == .changed },
+                      "后续帧 momentum phase = changed")
+        harness.check(frames.allSatisfy { $0.axis == .vertical }, "垂直惯性帧 axis = vertical")
+        harness.check(zip(frames, frames.dropFirst()).allSatisfy { abs($1.delta) < abs($0.delta) },
+                      "每帧位移单调递减")
 
-        var gapped = engine()
-        _ = gapped.physical(deltaUnits: 1, timestamp: 1000)
-        let reset = gapped.physical(deltaUnits: 1, timestamp: 1000.5)
-        harness.check(reset == .restarted, "超过续接窗口同向事件也会重置手势")
-        harness.check(abs(gapped.velocity - InertiaEngine.impulsePerUnit) < 0.000001,
-                      "间隔过久不叠加冲量")
+        let expected = InertiaEngine.analyticStopDistance(v0: v0, config: e.config)
+        let expectedTime = InertiaEngine.analyticStopTimeMs(v0: v0, config: e.config)
+        let rel = abs(total - expected) / expected
+        harness.check(rel < 0.005, "总位移 = 解析停止距离",
+                      String(format: "total=%.4f expected=%.4f", total, expected))
+        harness.check(abs(Double(frames.count) * dtMs - expectedTime) <= dtMs + 1e-6,
+                      "停止时刻与解析时长一致",
+                      String(format: "frames=%d time=%.1fms expected=%.1fms",
+                             frames.count, Double(frames.count) * dtMs, expectedTime))
+        harness.check(!e.active && e.velocity == 0, "停止后 active=false / v=0")
+        harness.check(e.step(now: 10) == nil, "停止后不再产出帧")
+        harness.check(frames.last?.isFinal == true, "最后一帧标记 final")
+        print(String(format: "     默认一格: v0=%.3f pt/ms, %.1f pt, %.0f ms",
+                     v0, total, Double(frames.count) * dtMs))
+    }
+
+    private static func testImpulseAndReverse(_ harness: inout Harness) {
+        print("\n[3] 冲量累加 / 反向 / 灵敏度 / 上限")
+        var e = engine()
+        _ = e.physical(deltaUnits: 1, timestamp: 0)
+        let one = e.velocity
+        let second = e.physical(deltaUnits: 1, timestamp: 0.005)
+        let third = e.physical(deltaUnits: 1, timestamp: 0.010)
+        harness.check(second == .continued && third == .continued,
+                      "5ms 内连续同向 = continued")
+        harness.check(abs(e.velocity - 3 * one) < 1e-12,
+                      "连续 3 格 → 初速约 1 格的 3 倍",
+                      "one=\(one) three=\(e.velocity)")
+
+        let reverse = e.physical(deltaUnits: -1, timestamp: 0.015)
+        harness.check(reverse == .restarted && e.velocity < 0, "反向立即换向")
+        harness.check(abs(e.velocity + one) < 1e-12,
+                      "反向只保留新方向冲量", "\(e.velocity)")
+        let reverseFrame = e.step(now: 0.02)
+        harness.check(reverseFrame != nil && reverseFrame!.delta < 0,
+                      "反向后的下一帧位移为负")
+
+        var slow = engine()
+        _ = slow.physical(deltaUnits: 1, timestamp: 0)
+        _ = slow.step(now: 0.2)
+        _ = slow.physical(deltaUnits: 1, timestamp: 0.2)
+        harness.check(slow.velocity < one * 2,
+                      "慢滚间隔内先衰减，累加更小", "\(slow.velocity)")
+
+        var quarter = engine(sensitivity: 0.25)
+        var half = engine(sensitivity: 0.5)
+        _ = quarter.physical(deltaUnits: 1, timestamp: 0)
+        _ = half.physical(deltaUnits: 1, timestamp: 0)
+        harness.check(abs(quarter.velocity / half.velocity - 0.5) < 1e-12,
+                      "灵敏度线性：0.25 vs 0.5")
+        harness.check(abs(half.velocity - 0.5) < 1e-12,
+                      "灵敏度就是每格 pt/ms", "\(half.velocity)")
+
+        var capped = engine(sensitivity: 0.5, maxVelocity: 1.0)
+        for i in 0..<10 {
+            _ = capped.physical(deltaUnits: 1, timestamp: Double(i) * 0.005)
+        }
+        harness.check(abs(capped.velocity - 1.0) < 1e-12,
+                      "冲量封顶在 maxVelocity", "\(capped.velocity)")
 
         var horizontal = engine()
-        harness.check(horizontal.start(velocity: 600, axis: .horizontal, timestamp: 1000),
+        harness.check(horizontal.start(velocity: 0.6, axis: .horizontal, timestamp: 0),
                       "可直接以外部速度启动水平惯性")
-        let horizontalFrame = horizontal.step()
-        harness.check(horizontalFrame?.axis == .horizontal && horizontalFrame!.delta > 0,
+        let horizontalFrame = horizontal.step(now: 0.01)
+        harness.check(horizontalFrame?.axis == .horizontal &&
+                      horizontalFrame!.delta > 0,
                       "水平惯性帧方向为「向右」")
-        let takeover = horizontal.physical(deltaUnits: 1, timestamp: 1000.1)
+        let takeover = horizontal.physical(deltaUnits: 1, timestamp: 0.02)
         harness.check(takeover == .restarted && horizontal.axis == .vertical,
                       "垂直滚轮接管水平惯性并切换轴")
 
         var canceled = engine()
-        _ = canceled.physical(deltaUnits: 1, timestamp: 1000)
-        _ = canceled.step()
+        _ = canceled.physical(deltaUnits: 1, timestamp: 0)
+        _ = canceled.step(now: 0.01)
         harness.check(canceled.cancel(), "cancel 报告有惯性在跑")
-        harness.check(!canceled.active && canceled.step() == nil, "cancel 后立即停止")
+        harness.check(!canceled.active && canceled.step(now: 0.02) == nil,
+                      "cancel 后立即停止")
     }
 
-    private static func testMultiplierLinear(_ harness: inout Harness) {
-        print("\n[3] 倍率线性")
-        var base = engine(speed: 1.0)
-        var fast = engine(speed: 2.5)
-        _ = base.physical(deltaUnits: 2, timestamp: 1000)
-        _ = fast.physical(deltaUnits: 2, timestamp: 1000)
-        let ratio = fast.velocity / base.velocity
-        harness.check(abs(ratio - 2.5) < 1e-12, "初速与倍率严格成正比",
-                      "ratio=\(ratio)")
+    private static func testPresetDecay(_ harness: inout Harness) {
+        print("\n[4] 预设衰减：0.990 比 0.998 更快")
+        var standard = engine(rate: standardRate)
+        var fast = engine(rate: fastRate)
+        _ = standard.start(velocity: 2, axis: .vertical, timestamp: 0)
+        _ = fast.start(velocity: 2, axis: .vertical, timestamp: 0)
+        let standardFrame = standard.step(now: 0.3)!
+        let fastFrame = fast.step(now: 0.3)!
+
+        let standardVelocity = 2 * pow(standardRate, 300)
+        let fastVelocity = 2 * pow(fastRate, 300)
+        harness.check(fast.velocity < standard.velocity,
+                      "同一时刻快速档剩余速度更低",
+                      "standard=\(standard.velocity) fast=\(fast.velocity)")
+        harness.check(abs(fastFrame.delta) < abs(standardFrame.delta),
+                      "快速档 300ms 位移更短")
+        harness.check(abs(standard.velocity - standardVelocity) < 1e-12 &&
+                      abs(fast.velocity - fastVelocity) < 1e-12,
+                      "剩余速度符合 rate^t 解析式")
+        print(String(format: "     300ms 后剩余速度: 标准 %.4f / 快速 %.4f pt/ms",
+                     standard.velocity, fast.velocity))
+    }
+
+    private static func printGlideTable() {
+        print("\n[参考表] 到 0.005 pt/ms 停止的总滑行")
+        for (label, rate) in [("标准", standardRate), ("快速", fastRate)] {
+            let config = InertiaConfig(decelerationRate: rate)
+            let distance = InertiaEngine.analyticStopDistance(v0: 2, config: config)
+            let time = InertiaEngine.analyticStopTimeMs(v0: 2, config: config)
+            print(String(format: "     %@ %.3f/ms, v0=2.000 pt/ms → %.1f pt / %.2f s",
+                         label, rate, distance, time / 1000))
+        }
+        let config = InertiaConfig()
+        let distance = InertiaEngine.analyticStopDistance(v0: 0.5, config: config)
+        let time = InertiaEngine.analyticStopTimeMs(v0: 0.5, config: config)
+        print(String(format: "     标准档默认一格 v0=0.500 pt/ms → %.1f pt / %.2f s",
+                     distance, time / 1000))
     }
 
     private static func testWheelUnits(_ harness: inout Harness) {
-        print("\n[4] 物理事件单位归一")
+        print("\n[5] 物理事件单位归一")
         harness.check(InertiaEngine.wheelUnits(lineDelta: 1, pointDelta: 10,
                                                fixedDelta: 0.3) == 1,
                       "有行增量时优先用行增量")
@@ -1504,7 +1700,7 @@ enum SelfTest {
     }
 
     private static func testSyntheticEvent(_ harness: inout Harness) {
-        print("\n[5] 合成事件字段 / 轴 / 自识别标记")
+        print("\n[6] 合成事件字段 / 轴 / 自识别标记")
         guard let vertical = SyntheticScroll.momentumEvent(axis: .vertical,
                                                             deltaPoints: 12,
                                                             phase: .changed),
@@ -1568,7 +1764,7 @@ enum SelfTest {
     }
 
     private static func testPanDirectionAndSensitivity(_ harness: inout Harness) {
-        print("\n[6] 侧键平移：方向 / 灵敏度 / 死区")
+        print("\n[7] 侧键平移：方向 / 灵敏度 / 死区")
 
         var p = PanMachine(config: PanConfig(sensitivity: 1.0))
         harness.check(p.mouseDown(button: 3, at: point(100), timestamp: 1000) == .engaged,
@@ -1604,7 +1800,7 @@ enum SelfTest {
     }
 
     private static func testPanPhasesAndRelease(_ harness: inout Harness) {
-        print("\n[7] 侧键平移 phase 序列 / 松手惯性尾巴")
+        print("\n[8] 侧键平移 phase 序列 / 松手惯性尾巴")
         var p = PanMachine(config: PanConfig(sensitivity: 1.0))
         _ = p.mouseDown(button: 3, at: point(0), timestamp: 1000)
         var actions = p.mouseMoved(to: point(10), timestamp: 1000.02)
@@ -1637,27 +1833,23 @@ enum SelfTest {
                       "\(releaseVelocity)")
 
         var e = engine()
-        harness.check(e.start(velocity: releaseVelocity, axis: .horizontal,
+        harness.check(e.start(velocity: releaseVelocity / 1000.0,
+                              axis: .horizontal,
                               timestamp: 1000.08),
-                      "松手启动水平惯性")
-        var tail: [Double] = []
-        var tailPhases: [MomentumPhase] = []
-        var allHorizontal = true
-        while let frame = e.step() {
-            tail.append(frame.delta)
-            tailPhases.append(frame.phase)
-            allHorizontal = allHorizontal && frame.axis == .horizontal
-        }
-        harness.check(!tail.isEmpty && allHorizontal, "惯性尾巴是水平轴")
+                      "松手启动水平惯性（pt/s → pt/ms）")
+        let tailFrames = runUntilStop(&e, start: 1000.08, dtMs: 1000.0 / 120.0)
+        let tail = tailFrames.map { $0.delta }
+        harness.check(!tail.isEmpty && tailFrames.allSatisfy { $0.axis == .horizontal },
+                      "惯性尾巴是水平轴")
         harness.check(tail.allSatisfy { $0 > 0 }, "惯性尾巴方向与平移一致")
         harness.check(zip(tail, tail.dropFirst()).allSatisfy { abs($1) < abs($0) },
                       "惯性尾巴单调递减")
-        harness.check(tailPhases.first == .began, "尾巴首帧 momentum began")
+        harness.check(tailFrames.first?.phase == .began, "尾巴首帧 momentum began")
         harness.check(!e.active, "尾巴降到阈值以下停止")
     }
 
     private static func testPanShortClick(_ harness: inout Harness) {
-        print("\n[8] 短按不动 → 重放后退点击")
+        print("\n[9] 短按不动 → 重放后退点击")
         var p = PanMachine(config: PanConfig())
         harness.check(p.mouseDown(button: 3, at: point(100), timestamp: 1000) == .engaged,
                       "按下后退键")
@@ -1684,7 +1876,7 @@ enum SelfTest {
     }
 
     private static func testPanLongHold(_ harness: inout Harness) {
-        print("\n[9] 长按零移动 → 空 began/ended，不后退")
+        print("\n[10] 长按零移动 → 空 began/ended，不后退")
         var p = PanMachine(config: PanConfig())
         _ = p.mouseDown(button: 3, at: point(100), timestamp: 1000)
         let result = p.mouseUp(button: 3, at: point(100), timestamp: 1000.40)
@@ -1696,7 +1888,7 @@ enum SelfTest {
     }
 
     private static func testPanGating(_ harness: inout Harness) {
-        print("\n[10] 前进键 / 开关关闭 → 零拦截零合成")
+        print("\n[11] 前进键 / 开关关闭 → 零拦截零合成")
         var forward = PanMachine(config: PanConfig(backButtonNumber: 3))
         harness.check(forward.mouseDown(button: 4, at: point(100), timestamp: 1000) == .ignored,
                       "前进键按下不进入平移")
@@ -1716,7 +1908,7 @@ enum SelfTest {
     }
 
     private static func testPanCancelAndReverse(_ harness: inout Harness) {
-        print("\n[11] 取消收尾 / 反向松手速度")
+        print("\n[12] 取消收尾 / 反向松手速度")
         var p = PanMachine(config: PanConfig())
         _ = p.mouseDown(button: 3, at: point(0), timestamp: 1000)
         _ = p.mouseMoved(to: point(20), timestamp: 1000.02)
