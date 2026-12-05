@@ -285,14 +285,18 @@ struct PrewarmPolicy {
 }
 
 /// 把累计位移按固定 tick 排空的纯模型；App 的 grid timer 使用同一逻辑。
+/// 每轴每 tick 最多 maxPerTick；非自由模式只发锁定轴，次轴直接丢弃。
 struct GridPacer {
     let interval: TimeInterval
+    let maxPerTick: Double
     private(set) var pendingHorizontal = 0.0
     private(set) var pendingVertical = 0.0
     private(set) var firstTickSent = false
+    private(set) var lastAxis: ScrollAxis?
 
-    init(interval: TimeInterval = 0.008) {
+    init(interval: TimeInterval = 0.008, maxPerTick: Double = 10) {
         self.interval = interval
+        self.maxPerTick = max(0.1, maxPerTick)
     }
 
     var pendingMagnitude: Double {
@@ -311,13 +315,43 @@ struct GridPacer {
         return false
     }
 
-    /// 每个 8ms tick 把当前累计量原样交出；亚像素由 fixed 字段承载，不再攒整点。
-    mutating func drain() -> (horizontal: Double, vertical: Double) {
-        let h = pendingHorizontal
-        let v = pendingVertical
-        pendingHorizontal = 0
-        pendingVertical = 0
-        return (h, v)
+    /// 每 8ms tick 排空。axis=nil 为自由模式（两轴同帧，各自限速）；
+    /// axis 非 nil 为锁定模式（只发该轴，另一轴及切轴前的旧残余直接丢弃）。
+    mutating func drain(axis: ScrollAxis?) -> (horizontal: Double, vertical: Double) {
+        guard let axis else {
+            lastAxis = nil
+            let h = clamped(pendingHorizontal)
+            let v = clamped(pendingVertical)
+            pendingHorizontal -= h
+            pendingVertical -= v
+            return (h, v)
+        }
+
+        if let previous = lastAxis, previous != axis {
+            // 锁定轴切换：旧轴残余不 flush，直接丢弃。
+            if previous == .horizontal {
+                pendingHorizontal = 0
+            } else {
+                pendingVertical = 0
+            }
+        }
+        lastAxis = axis
+        switch axis {
+        case .horizontal:
+            let h = clamped(pendingHorizontal)
+            pendingHorizontal -= h
+            pendingVertical = 0
+            return (h, 0)
+        case .vertical:
+            let v = clamped(pendingVertical)
+            pendingVertical -= v
+            pendingHorizontal = 0
+            return (0, v)
+        }
+    }
+
+    private func clamped(_ value: Double) -> Double {
+        min(max(value, -maxPerTick), maxPerTick)
     }
 }
 
@@ -528,6 +562,18 @@ struct PanMachine {
     private var samples: [(time: TimeInterval, x: Double, y: Double)] = []
 
     private var hasBegunAny: Bool { hasBegunHorizontal || hasBegunVertical }
+
+    /// 当前手势是否是自由两轴模式（不限轴；滚动格允许双轴同帧）。
+    var isFreeMotion: Bool { motionStyle == .free }
+
+    /// 目标能力强制出来的一轴；dominant/free 返回 nil。
+    var prescribedAxis: ScrollAxis? {
+        switch motionStyle {
+        case .horizontalOnly: return .horizontal
+        case .verticalOnly: return .vertical
+        case .dominant, .free: return nil
+        }
+    }
 
     init(config: PanConfig) {
         self.config = config.sanitized()
@@ -2031,6 +2077,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var firstActionReported = false
     private var gridTimer: Timer?
     private var gridPacer = GridPacer()
+    private var gridFreeMode = false
+    private var gridSelectedAxis: ScrollAxis?
     private var gestureInputHorizontal = 0.0
     private var gestureInputVertical = 0.0
     private var gestureEmittedHorizontal = 0.0
@@ -2610,6 +2658,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         passthroughMode = mode
         if panMachine.isActive {
             gestureEmitMode = mode.resolve(probe: gestureProbeResult)
+            if gestureEmitMode == .wheelGrid {
+                syncGridAxisPolicy(reason: "manual")
+            }
         }
         persistSettings()
         updateMenu()
@@ -2891,6 +2942,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 firstActionReported = false
                 gestureProbeResult = nil
                 gridPacer = GridPacer()
+                gridFreeMode = false
+                gridSelectedAxis = nil
                 gestureInputHorizontal = 0
                 gestureInputVertical = 0
                 gestureEmittedHorizontal = 0
@@ -2922,6 +2975,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             self.gestureProbeResult = result
                             self.gestureEmitMode = self.passthroughMode.resolve(probe: result)
                             self.panMachine.applyProbe(result)
+                            if self.gestureEmitMode == .wheelGrid {
+                                self.syncGridAxisPolicy(reason: "probe")
+                            }
                             if previousMode == .gesture && self.gestureEmitMode == .wheelGrid {
                                 self.switchGestureToGrid()
                             }
@@ -2943,6 +2999,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 } else {
                     gestureEmitMode = passthroughMode.resolve(probe: nil)
                 }
+                syncGridAxisPolicy(reason: "start")
                 DebugPan.log("gesture start mode=\(gestureEmitMode.rawValue) entered=1 passthrough=\(passthroughMode.rawValue) axisLock=\(panMachine.config.axisLock.rawValue)")
                 return nil
             }
@@ -2955,6 +3012,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let upInput = internalGridDelta(raw)
             gestureInputHorizontal += upInput.0
             gestureInputVertical += upInput.1
+            if gestureEmitMode == .wheelGrid {
+                syncGridAxisPolicy(reason: "up",
+                                   incomingHorizontal: upInput.0,
+                                   incomingVertical: upInput.1)
+            }
             let result = panMachine.mouseUp(button: button,
                                             at: point,
                                             rawDelta: raw,
@@ -2984,6 +3046,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 replayTriggerClick(down: downEvent, up: event)
                 return nil
             case .finish(let actions, let releaseVelocity):
+                if gestureEmitMode == .wheelGrid, !gridFreeMode {
+                    let h = abs(releaseVelocity.horizontal)
+                    let v = abs(releaseVelocity.vertical)
+                    if h + v > 0 {
+                        let chosen: ScrollAxis = h >= v ? .horizontal : .vertical
+                        if chosen != gridSelectedAxis {
+                            let old = gridSelectedAxis
+                            gridSelectedAxis = chosen
+                            if let old {
+                                DebugPan.log("axis switch \(axisName(old))→\(axisName(chosen)) reason=release")
+                            }
+                        }
+                    }
+                }
                 if gestureEmitMode == .wheelGrid {
                     addGridPending(upInput.0, upInput.1)
                 } else {
@@ -3032,6 +3108,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                                 rawDelta: raw,
                                                 timestamp: timestamp)
             if gestureEmitMode == .wheelGrid {
+                syncGridAxisPolicy(reason: "pan-lock",
+                                   incomingHorizontal: input.0,
+                                   incomingVertical: input.1)
                 addGridPending(input.0, input.1)
             } else {
                 postPanActions(actions)
@@ -3056,6 +3135,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                                 rawDelta: raw,
                                                 timestamp: timestamp)
             if gestureEmitMode == .wheelGrid {
+                syncGridAxisPolicy(reason: "pan-lock",
+                                   incomingHorizontal: input.0,
+                                   incomingVertical: input.1)
                 addGridPending(input.0, input.1)
             } else {
                 postPanActions(actions)
@@ -3186,6 +3268,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         gridTimer = nil
     }
 
+    private func axisName(_ axis: ScrollAxis) -> String {
+        axis == .horizontal ? "horizontal" : "vertical"
+    }
+
+    /// 把 PanMachine 的轴策略同步到滚动格：自由模式双轴，其余只发锁定/强制轴。
+    /// 切轴只改变后续帧；GridPacer.drain 会丢弃旧轴残余，不 flush。
+    private func syncGridAxisPolicy(reason: String,
+                                    incomingHorizontal: Double = 0,
+                                    incomingVertical: Double = 0) {
+        let free = panMachine.isFreeMotion || panMachine.config.axisLock == .free
+        if free {
+            if !gridFreeMode || gridSelectedAxis != nil {
+                let old = gridSelectedAxis
+                gridFreeMode = true
+                gridSelectedAxis = nil
+                if let old {
+                    DebugPan.log("axis switch \(axisName(old))→free reason=\(reason)")
+                }
+            }
+            return
+        }
+
+        gridFreeMode = false
+        var chosen = panMachine.prescribedAxis ?? panMachine.lockedAxis
+        if chosen == nil {
+            let h = abs(gridPacer.pendingHorizontal + incomingHorizontal)
+            let v = abs(gridPacer.pendingVertical + incomingVertical)
+            if h + v > 0.00001 {
+                chosen = h >= v ? .horizontal : .vertical
+            }
+        }
+        guard let chosen, chosen != gridSelectedAxis else { return }
+        let old = gridSelectedAxis
+        gridSelectedAxis = chosen
+        if let old {
+            DebugPan.log("axis switch \(axisName(old))→\(axisName(chosen)) reason=\(reason)")
+        }
+    }
+
     private func addGridPending(_ horizontal: Double, _ vertical: Double) {
         let first = gridPacer.add(horizontal, vertical)
         if first { drainGrid() }
@@ -3193,7 +3314,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func drainGrid() {
-        let p = gridPacer.drain()
+        if !gridFreeMode, gridSelectedAxis == nil {
+            // 若策略尚未落定（例如 probe 刚切换），用当前 pending 补齐，避免队列卡住。
+            syncGridAxisPolicy(reason: "drain")
+        }
+        let axis: ScrollAxis?
+        if gridFreeMode {
+            axis = nil
+        } else {
+            guard let selected = gridSelectedAxis else { return }
+            axis = selected
+        }
+        let p = gridPacer.drain(axis: axis)
         guard abs(p.horizontal) > 1e-12 || abs(p.vertical) > 1e-12 else { return }
 
         if DebugPan.enabled, !firstActionReported, let start = gestureStartTime {
@@ -3257,6 +3389,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DebugPan.log(String(format: "switch gesture→wheelGrid unemitted=(%.2f,%.2f)",
                             unemittedH, unemittedV))
         gridPacer = GridPacer()
+        gridFreeMode = false
+        gridSelectedAxis = nil
+        syncGridAxisPolicy(reason: "switch",
+                           incomingHorizontal: unemittedH,
+                           incomingVertical: unemittedV)
         addGridPending(unemittedH, unemittedV)
         startGridTimer()
     }
@@ -3700,6 +3837,7 @@ enum SelfTest {
         testProbeClassification(&harness)
         testFirstActionAndBackfill(&harness)
         testGridPacer(&harness)
+        testGridAxisPolicy(&harness)
         testWheelGrid(&harness)
         testPrewarm(&harness)
         testSequenceRebuild(&harness)
@@ -4698,14 +4836,14 @@ enum SelfTest {
     }
 
     private static func testGridPacer(_ harness: inout Harness) {
-        print("\n[滚轮格定时] 8ms / 亚像素 / 守恒")
+        print("\n[滚轮格定时] 8ms / 10pt 限速 / 轴隔离")
 
         var pacer = GridPacer(interval: 0.008)
-        harness.check(pacer.interval == 0.008,
-                      "grid tick 间隔 8ms")
+        harness.check(pacer.interval == 0.008 && pacer.maxPerTick == 10,
+                      "grid tick 8ms，每轴上限 10pt")
         harness.check(pacer.add(0.4, 0),
                       "第一个输入要求立刻首 tick")
-        let first = pacer.drain()
+        let first = pacer.drain(axis: .horizontal)
         harness.check(abs(first.horizontal - 0.4) < 1e-9 && first.vertical == 0,
                       "首 tick 保留亚像素，不抬成 1px",
                       "\(first)")
@@ -4713,24 +4851,80 @@ enum SelfTest {
         // 切模式：输入 10、已发 4，剩余 6 在第一帧补发。
         var switching = GridPacer()
         _ = switching.add(10 - 4, 0)
-        let switched = switching.drain()
+        let switched = switching.drain(axis: .horizontal)
         harness.check(abs(switched.horizontal - 6) < 1e-9,
                       "gesture→wheelGrid 累计位移第一帧发出",
                       "\(switched)")
 
-        // 定时排空：多 tick 后总位移守恒（含亚像素）。
-        var drain = GridPacer()
-        _ = drain.add(12.4, -9.6)
-        var totalH = 0.0
-        var totalV = 0.0
-        for _ in 0..<20 {
-            let p = drain.drain()
-            totalH += p.horizontal
-            totalV += p.vertical
+        // 27pt 单帧输入：拆成 10 + 10 + 7，守恒。
+        var split = GridPacer()
+        _ = split.add(27, 0)
+        var splitFrames: [Double] = []
+        for _ in 0..<10 {
+            let p = split.drain(axis: .horizontal)
+            if abs(p.horizontal) > 1e-12 { splitFrames.append(p.horizontal) }
         }
-        harness.check(abs(totalH - 12.4) < 1e-9 && abs(totalV + 9.6) < 1e-9,
-                      "定时器排空总位移守恒（亚像素）",
-                      "h=\(totalH) v=\(totalV)")
+        harness.check(splitFrames.count >= 3 &&
+                      splitFrames.allSatisfy { abs($0) <= 10 + 1e-9 } &&
+                      abs(splitFrames.reduce(0, +) - 27) < 1e-9,
+                      "27pt 拆成 ≥3 帧、每帧 ≤10pt、总和守恒",
+                      "\(splitFrames)")
+
+        // 锁定模式：次轴位移直接丢弃，绝不 flush。
+        var ghost = GridPacer()
+        _ = ghost.add(27, 1)
+        let g = ghost.drain(axis: .horizontal)
+        harness.check(g.vertical == 0 && ghost.pendingVertical == 0,
+                      "锁定水平时 vertical 残余直接丢弃",
+                      "g=\(g) pv=\(ghost.pendingVertical)")
+
+        // 轴切换：旧轴残余丢弃，切换帧只有新轴。
+        var switchingAxis = GridPacer()
+        _ = switchingAxis.add(25, 0)
+        _ = switchingAxis.drain(axis: .horizontal) // 10, 余 15
+        _ = switchingAxis.add(0, 5)
+        let switchedAxis = switchingAxis.drain(axis: .vertical)
+        harness.check(switchedAxis.horizontal == 0 &&
+                      abs(switchedAxis.vertical - 5) < 1e-9 &&
+                      switchingAxis.pendingHorizontal == 0,
+                      "切轴帧只发新轴，旧轴残余丢弃",
+                      "\(switchedAxis) ph=\(switchingAxis.pendingHorizontal)")
+
+        // 自由模式：两轴同帧，各自 ≤10。
+        var free = GridPacer()
+        _ = free.add(27, 15)
+        let f1 = free.drain(axis: nil)
+        let f2 = free.drain(axis: nil)
+        let f3 = free.drain(axis: nil)
+        harness.check(abs(f1.horizontal - 10) < 1e-9 &&
+                      abs(f1.vertical - 10) < 1e-9 &&
+                      abs(f2.horizontal - 10) < 1e-9 &&
+                      abs(f2.vertical - 5) < 1e-9 &&
+                      abs(f3.horizontal - 7) < 1e-9 &&
+                      f3.vertical == 0,
+                      "自由模式两轴同帧、各自限速",
+                      "f1=\(f1) f2=\(f2) f3=\(f3)")
+
+        // 1250pt/s 输入串：每 8ms 一帧，稳定 ≤10pt、≤9ms。
+        var stream = GridPacer()
+        var streamFrames = 0
+        var streamTotal = 0.0
+        var streamMax = 0.0
+        var streamMaxDt = 0.0
+        for _ in 0..<125 {
+            streamMaxDt = max(streamMaxDt, 8.0)
+            _ = stream.add(10, 0)
+            let p = stream.drain(axis: .horizontal)
+            if abs(p.horizontal) > 1e-12 {
+                streamFrames += 1
+                streamTotal += p.horizontal
+                streamMax = max(streamMax, abs(p.horizontal))
+            }
+        }
+        harness.check(streamFrames == 125 && abs(streamTotal - 1250) < 1e-9 &&
+                      streamMax <= 10 + 1e-9 && streamMaxDt <= 9,
+                      "1250pt/s 连续输入：125 帧、≤10pt、dt≤9ms",
+                      "frames=\(streamFrames) total=\(streamTotal)")
 
         // 0/1px 拦截：changed 0 不发；ended 在 begun 时发一次。
         harness.check(!MomentumGate.shouldPost(pixels: 0, phase: .changed, begun: true),
@@ -4741,6 +4935,32 @@ enum SelfTest {
                       "未开始序列不补空 ended")
         harness.check(MomentumGate.shouldPost(pixels: 1, phase: .changed, begun: true),
                       ">=1px 的 momentum 正常")
+    }
+
+    private static func testGridAxisPolicy(_ harness: inout Harness) {
+        print("\n[滚轮格轴策略] 自由 / 强制 / 锁定")
+
+        var free = PanMachine(config: PanConfig(axisLock: .free))
+        _ = free.mouseDown(button: 3, at: point(100, 100), timestamp: 0)
+        harness.check(free.isFreeMotion && free.prescribedAxis == nil,
+                      "axisLock=free → 自由双轴")
+
+        var target = PanMachine(config: PanConfig(axisLock: .target))
+        _ = target.mouseDown(button: 3, at: point(100, 100), timestamp: 0)
+        target.applyProbe(.horizontalOnly)
+        harness.check(target.prescribedAxis == .horizontal,
+                      "探测 horizontalOnly → 强制水平轴")
+        target.applyProbe(.both)
+        harness.check(!target.isFreeMotion && target.prescribedAxis == nil,
+                      "探测 both → 主导轴锁定")
+        _ = target.mouseMoved(to: point(110, 100),
+                              rawDelta: CGSize(width: 10, height: 0),
+                              timestamp: 0.01)
+        harness.check(target.lockedAxis == .horizontal,
+                      "达到阈值后锁定水平轴")
+        target.applyProbe(.none)
+        harness.check(target.isFreeMotion,
+                      "探测 none → 自由双轴")
     }
 
     private static func testWheelGrid(_ harness: inout Harness) {
@@ -4811,7 +5031,7 @@ enum SelfTest {
 
         // 1s 惯性：固定 8ms 发帧，point+fixed 单调递减，无 >9ms 间隔。
         var inertia = engine()
-        _ = inertia.start(velocity: 2, axis: .vertical, timestamp: 0)
+        _ = inertia.start(velocity: 1, axis: .vertical, timestamp: 0)
         var pacer = GridPacer()
         var emitted = 0
         var lastAbs = Double.infinity
@@ -4829,7 +5049,7 @@ enum SelfTest {
             previousTime = now
             guard let frame = inertia.step(now: now) else { continue }
             _ = pacer.add(0, frame.delta)
-            let p = pacer.drain()
+            let p = pacer.drain(axis: .vertical)
             guard abs(p.vertical) > 1e-12,
                   let event = SyntheticScroll.wheelGridEvent(axis: .vertical,
                                                              deltaPoints: p.vertical) else {

@@ -105,6 +105,8 @@ defaults write local.wheel-inertia panButtonNumber -int 3
   - `rangeUnknown`（有 AXScrollArea 但 AX 没有 scrollbar/range，Orca/Electron 常见）：按自由两轴处理。
   - **默认所有 probe 结果（none / rangeUnknown / both / 单轴）都走无相位滚轮格**：`continuous=1`、`scrollPhase=0` / `momentumPhase=0`；Chromium/Finder/Edge 都按普通滚动处理。只有菜单手动选「手势（相位流）」才走 Began/Changed/Ended。
   - 滚轮格由固定 **8ms** timer 排空，手前段和惯性都每 8ms 发一帧；输入事件只累计，第一个输入立即出首 tick。
+  - **每轴每 tick 最多 10pt（约 1250pt/s）**，超出部分留在队列下一帧继续发；27pt 会拆成 10 + 10 + 7，不并帧、不丢。
+  - 非自由模式**一帧只发一个轴**；锁定轴的次轴位移直接丢弃不 flush；自由模式（`none`/`rangeUnknown` 或轴锁定=自由）才双轴同帧，并各自限速。切轴日志：`axis switch horizontal→vertical reason=...`。
   - 亚像素用 fixed 承载：每帧 `points` 可不足 1 点，`point` 取整、`fixed = points*65536/10`（16.16 定点）；只有 point 与 fixed 都为 0 且无相位时才跳过。
   - 三个 delta 字段按 OpenLogi 写序写满：整数行 → fixed-point → point，point 最后写保证像素精度；投放用 `.cghidEventTap` + `CGEventSource(stateID: .hidSystemState)`。
   - 惯性阈值 5 pt/s；跨阈值前那帧即使 <1 点也发完再停，之后不再发。无相位模式没有 ended；手动手势模式保留原 ended 收尾。
@@ -124,7 +126,7 @@ pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'; open "Wheel Inertia.ap
 ```
 
 - 首行打印 `ax=` / `post=` / `natural=` / `axisLock=` / `passthrough=` / 平移按键和灵敏度；先确认 `ax=true` 且 `post=true`（没有就去菜单授权；ad-hoc 重建后授权可能失效）。`axisLock=target` 时还会打印 AX 探测结果/耗时/缓存。
-- 每帧 emit 行包含 `mode=gesture|wheelGrid`、axis、delta、point/fixed、连续/phase、`dt=` 帧间隔；另有 `gesture start mode=... entered=1`、`grid tick`、`switch gesture→wheelGrid`、`rebuild-sequence`、首个 action 耗时、`probe prewarm ...` 和 probe 完成耗时。
+- 每帧 emit 行包含 `mode=gesture|wheelGrid`、axis、delta、point/fixed、连续/phase、`dt=` 帧间隔；另有 `axis switch ... reason=...`、`gesture start mode=... entered=1`、`grid tick`、`switch gesture→wheelGrid`、`rebuild-sequence`、首个 action 耗时、`probe prewarm ...` 和 probe 完成耗时。
 - gesture momentum 的 0 delta 不再发；低于阈值只补一次 ended，grid 模式完全没有 momentum phase；无相位模式也不发空 ended。
 - 拖动时打印光标 `point=(x,y)` 与 `raw=(x,y)`（`kCGMouseEventDeltaX/Y` 原始相对位移）、`action ... pixels=`、实际发出的 `emit gesture ... point1= point2= scrollPhase=`，以及被吞的 `swallow down/up/drag button=`。
 - 在 Finder 列视图末端复现时，日志能直接分开：
