@@ -38,6 +38,7 @@ codesign -dv "Wheel Inertia.app"
 ● 启用
   辅助功能授权（未授权，点此请求…）   ← 仅未授权时出现
   滚动速度 ▸  ●1.0× / 0.7× / 1.5×
+  复制粘贴 ▸  ●开 / 关
   触发键：鼠标右键 ▸
       鼠标右键        ●（默认）
       鼠标中键
@@ -51,6 +52,7 @@ codesign -dv "Wheel Inertia.app"
 - 「滚动速度」同时缩放拖动位移与松手动量；档位 1.0× / 0.7× / 1.5×，旧值吸附到最近档（2.0→1.5，0.5→0.7）。
 - 轴锁定固定为「按目标」：AX 探测的 horizontalOnly/verticalOnly/both/none/rangeUnknown 逻辑保留，用户不可改。
 - 「触发键」前四项固定为鼠标右键/中键/后退/前进；「自定义…」打开捕获窗口，支持鼠标 0..31 与键盘 keyCode+修饰键（含纯修饰键）。
+- 「复制粘贴」默认开：长按左键复制、单击中键粘贴；触发键设为中键时自动禁用中键粘贴并在菜单提示冲突。
 - 手感参数写死：`rate=0.998/ms`、停止阈值 `0.005pt/ms`、动量封顶 `8000pt/s`、拖动每轴每 tick 10pt，不再暴露菜单。
 - 设置保存在 `UserDefaults`（bundle id `local.wheel-inertia`）。启动时一次性清理旧键 `speedMultiplier/decay/stopThreshold/backButtonNumber/panReverse/maxVelocity`。
 
@@ -77,14 +79,17 @@ codesign -dv "Wheel Inertia.app"
 - 鼠标命名：鼠标左键 / 鼠标右键 / 鼠标中键 / 鼠标后退键 / 鼠标前进键 / 鼠标自定义键。
 - 键盘命名：F1–F20、Space、Return、Tab、Escape、Home、End、Page Up、Page Down、↑↓←→、A–Z、0–9；修饰键前缀 `⌃⌥⇧⌘`（如 `⌥Space`、`⇧F13`）；纯修饰键显示 `⌃⌥⇧⌘`/`Caps Lock`/`Fn`。
 - 持久化：`triggerKind` + `triggerButtonNumber` / `triggerKeyCode` + `triggerModifiers`。
-- 左键只能通过「自定义…」绑定；它会拦截正常点击/拖动，打不开菜单时用终端恢复：
+- 左键不参与平移触发；自定义窗口捕获左键也不会改变正常左键行为。
 
-```sh
-defaults write local.wheel-inertia triggerKind -string mouse
-defaults write local.wheel-inertia triggerButtonNumber -int 1
-pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'
-open "Wheel Inertia.app"
-```
+## 复制粘贴
+
+默认开启。菜单「复制粘贴 ▸ 开 / 关」。
+
+- **长按左键复制**：按住左键 ≥450ms 且位移 <4pt 时发 `⌘C`；松手时吞掉这次 up，并在同一位置合成一次完整左键单击（down+up），用于折叠选区。
+- 长按判定期左键 down/drag 都原样放行，不阻塞拖选/拖放；位移 ≥4pt 或提前松开则不复制。
+- **单击中键粘贴**：吞掉中键 down/up，发 `⌘V`。
+- 触发键=中键时禁用中键粘贴，菜单标题显示 `复制粘贴（中键粘贴已禁用：触发键=中键）`；中键仍按触发键平移。
+- 复制/粘贴不影响右键/后退/前进平移；左键普通单击/双击/拖选/拖放零拦截（已复制后的那一次 up 除外）。
 
 ## 2D 平移与方向
 
@@ -185,9 +190,9 @@ pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'; open "Wheel Inertia.ap
 ## 已知坑
 
 - **右键作为触发键**：macOS 的右键走 rightMouseDown/Up/Dragged，本工具单独处理并吞掉拖动；短按会重放右键。
-- **绑左键会影响正常点击/拖动**：左键只能通过「自定义…」绑定，所有左键按下都会进入平移判定；打不开菜单时按上面把 `triggerButtonNumber=1` 重置。
+- **左键不能作为触发键**：正常操作中左键 down/up/drag 永不拦截；自定义窗口即使捕获左键也不会用于平移。
 - **自定义窗口会吞掉捕获输入**：窗口打开期间窗口外的第一个鼠标/键盘输入不会触发它原本的动作；Enter/Esc 固定用于确认/取消，不参与绑定。
-- **左键永不拦截**：即使自定义窗口捕获过左键，正常操作中左键 down/up/drag 也会原样传给系统；不要用左键做触发键。
+- **左键长按复制**：450ms/4pt 窗口内不动才复制；拖选、拖放、单击、双击均不受影响；已复制后的 up 会被吞以折叠选区。
 - **合成无相位 continuous 事件并非所有 App 都认**：Electron/游戏/远程桌面/部分 Java 应用可能表现异常；这是目标 App 的事件处理差异。
 - **短按判定靠 3 点 / 250 ms**：手抖超过 3 点会被当成平移，长按超过 250 ms 则不会再触发点击重放。
 - **自然滚动是全局设置**：切换后下一次按住平移按键生效，不需要重启 App。

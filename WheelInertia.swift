@@ -496,6 +496,67 @@ struct TriggerBinding: Equatable {
     }
 }
 
+enum CopyPasteConfig {
+    static let longPressMs: Double = 450
+    static let moveTolerance: Double = 4
+    static let copyKey: CGKeyCode = 8
+    static let pasteKey: CGKeyCode = 9
+    static let longPressDuration: TimeInterval = longPressMs / 1000.0
+}
+
+/// 长按左键复制判定：只有按住够久且几乎不移动才触发。
+struct LeftLongPressState {
+    private(set) var startedAt: TimeInterval?
+    private(set) var startPoint: CGPoint = .zero
+    private(set) var copied = false
+
+    var isPending: Bool { startedAt != nil }
+    var isCopied: Bool { copied }
+
+    mutating func begin(point: CGPoint, timestamp: TimeInterval) {
+        startedAt = timestamp
+        startPoint = point
+        copied = false
+    }
+
+    /// 返回 true 表示仍待判定；位置或 raw delta 达到阈值即取消。
+    @discardableResult
+    mutating func moved(to point: CGPoint, rawDelta: CGSize) -> Bool {
+        guard let _ = startedAt else { return false }
+        let dx = point.x - startPoint.x
+        let dy = point.y - startPoint.y
+        let positionMove = hypot(dx, dy)
+        let rawMove = hypot(rawDelta.width, rawDelta.height)
+        if max(positionMove, rawMove) >= CopyPasteConfig.moveTolerance {
+            startedAt = nil
+            return false
+        }
+        return true
+    }
+
+    @discardableResult
+    mutating func tick(now: TimeInterval) -> Bool {
+        guard let start = startedAt,
+              now - start >= CopyPasteConfig.longPressDuration else { return false }
+        startedAt = nil
+        copied = true
+        return true
+    }
+
+    /// 松手返回 true 表示本次按下已复制，调用方需吞 up 并补一次单击取消选区。
+    mutating func release() -> Bool {
+        let didCopy = copied
+        startedAt = nil
+        copied = false
+        return didCopy
+    }
+
+    mutating func reset() {
+        startedAt = nil
+        copied = false
+    }
+}
+
 enum MouseButtonCatalog {
     static func name(for button: Int64) -> String {
         switch button {
@@ -1434,6 +1495,10 @@ enum SyntheticScroll {
         mark(event)
     }
 
+    static func markForSynthetic(_ event: CGEvent) {
+        mark(event)
+    }
+
     private static func mark(_ event: CGEvent) {
         // 魔数 + 内部状态：自己发出的事件必须被自己跳过。
         event.setIntegerValueField(.eventSourceUserData, value: magic)
@@ -2177,6 +2242,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         static let enabled = "enabled"
         static let panSensitivity = "panSensitivity"
         static let panButton = "panButtonNumber"
+        static let copyPaste = "copyPasteEnabled"
         static let triggerButton = "triggerButtonNumber"
         static let triggerKind = "triggerKind"
         static let triggerKeyCode = "triggerKeyCode"
@@ -2207,6 +2273,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var enabled = true
     private var panSensitivity = ScrollSpeed.defaultValue
     private var triggerBinding = TriggerBinding.defaultBinding
+    private var copyPasteEnabled = true
+    private var leftLongPress = LeftLongPressState()
+    private var longPressTimer: Timer?
+    private var middlePasteSwallowUp = false
 
     private var panButtonNumber: Int64 {
         get { triggerBinding.buttonNumber }
@@ -2252,6 +2322,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var menu: NSMenu!
     private var toggleMenuItem: NSMenuItem!
     private var speedMenu: NSMenu!
+    private var copyPasteRootItem: NSMenuItem!
+    private var copyPasteMenu: NSMenu!
     private var authItem: NSMenuItem!
     private var panButtonRootItem: NSMenuItem!
     private var panButtonMenu: NSMenu!
@@ -2270,6 +2342,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     var suppressOutputForSelfTest = false
     var suppressPersistenceForSelfTest = false
     private(set) var replayCountForSelfTest = 0
+    var copyPasteEnabledForSelfTest: Bool { copyPasteEnabled }
+    var postedKeyCountForSelfTest = 0
+    private(set) var postedKeyForSelfTest: PostedKeyForSelfTest?
+    private(set) var syntheticLeftClickCountForSelfTest = 0
+
+    struct PostedKeyForSelfTest: Equatable {
+        let keyCode: Int64
+        let flags: CGEventFlags
+        let tap: CGEventTapLocation
+        let marked: Bool
+    }
 
     func setClickThresholdsForSelfTest(distance: Double, duration: TimeInterval) {
         panMachine.config.clickDistanceThreshold = distance
@@ -2282,10 +2365,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     func resetForSelfTest() {
         closeCaptureWindow()
+        cancelLongPress()
+        middlePasteSwallowUp = false
         cancelPan()
         stopAllInertia()
         replayGuardUntil = 0
         updateMenu()
+    }
+
+    func setCopyPasteEnabledForSelfTest(_ value: Bool) {
+        setCopyPasteEnabled(value)
+    }
+
+    func fireLeftLongPressForSelfTest() {
+        guard let start = leftLongPress.startedAt else { return }
+        fireLeftLongPressIfDue(now: start + CopyPasteConfig.longPressDuration + 0.001)
     }
 
     // MARK: 生命周期
@@ -2295,6 +2389,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         defaults.register(defaults: [
             Key.enabled: true,
             Key.panSensitivity: ScrollSpeed.defaultValue,
+            Key.copyPaste: true,
         ])
         loadSettings()
         if !currentTrusted() {
@@ -2322,6 +2417,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         trustActivationObserver = nil
         closeCaptureWindow()
+        cancelLongPress()
         cancelPan()
         stopAllInertia()
         destroyTap()
@@ -2352,6 +2448,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                                         keyCode: keyCode,
                                         modifiers: modifiers)
 
+        copyPasteEnabled = defaults.bool(forKey: Key.copyPaste)
+
         let storedSpeed = (defaults.object(forKey: Key.panSensitivity) as? NSNumber)?.doubleValue
             ?? ScrollSpeed.defaultValue
         panSensitivity = ScrollSpeed.snapped(storedSpeed)
@@ -2377,6 +2475,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         defaults.set(triggerBinding.kind.rawValue, forKey: Key.triggerKind)
         defaults.set(Int(triggerBinding.keyCode), forKey: Key.triggerKeyCode)
         defaults.set(Int(triggerBinding.modifiers), forKey: Key.triggerModifiers)
+        defaults.set(copyPasteEnabled, forKey: Key.copyPaste)
     }
 
     private func applyConfig() {
@@ -2547,6 +2646,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         speedRoot.submenu = speedMenu
         target.addItem(speedRoot)
 
+        copyPasteRootItem = NSMenuItem(title: "复制粘贴",
+                                       action: nil,
+                                       keyEquivalent: "")
+        copyPasteMenu = NSMenu(title: "复制粘贴")
+        for (value, title) in [(true, "开"), (false, "关")] {
+            let item = NSMenuItem(title: title,
+                                  action: #selector(pickCopyPaste(_:)),
+                                  keyEquivalent: "")
+            item.target = self
+            item.representedObject = NSNumber(value: value)
+            copyPasteMenu.addItem(item)
+        }
+        copyPasteRootItem.submenu = copyPasteMenu
+        target.addItem(copyPasteRootItem)
+
         panButtonRootItem = NSMenuItem(title: "触发键：\(triggerBinding.displayName)",
                                         action: nil,
                                         keyEquivalent: "")
@@ -2584,8 +2698,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         menuRefreshCountForSelfTest += 1
         toggleMenuItem.title = MenuLayout.toggleTitle(enabled: enabled)
         authItem?.isHidden = trusted
+        copyPasteRootItem?.title = copyPasteMenuTitle
         panButtonRootItem?.title = "触发键：\(triggerBinding.displayName)"
         mark(speedMenu, value: panSensitivity)
+        markCopyPaste()
         rebuildPanButtonMenu()
 
         let tooltip: String
@@ -2607,6 +2723,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         for item in submenu.items {
             guard let number = item.representedObject as? NSNumber else { continue }
             item.state = abs(number.doubleValue - value) < 0.000001 ? .on : .off
+        }
+    }
+
+    private var copyPasteMenuTitle: String {
+        if triggerBinding.kind == .mouse && triggerBinding.buttonNumber == 2 {
+            return "复制粘贴（中键粘贴已禁用：触发键=中键）"
+        }
+        return "复制粘贴"
+    }
+
+    private func markCopyPaste() {
+        guard let copyPasteMenu else { return }
+        for item in copyPasteMenu.items {
+            guard let number = item.representedObject as? NSNumber else { continue }
+            item.state = number.boolValue == copyPasteEnabled ? .on : .off
         }
     }
 
@@ -2650,11 +2781,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             refreshEnvironment(force: true)
         } else {
             closeCaptureWindow()
+            cancelLongPress()
+            middlePasteSwallowUp = false
             cancelPan()
             stopAllInertia()
             destroyTap()
             updateMenu()
         }
+    }
+
+    @objc private func pickCopyPaste(_ sender: NSMenuItem) {
+        guard let value = (sender.representedObject as? NSNumber)?.boolValue else { return }
+        setCopyPasteEnabled(value)
+    }
+
+    private func setCopyPasteEnabled(_ value: Bool) {
+        copyPasteEnabled = value
+        if !value {
+            cancelLongPress()
+            middlePasteSwallowUp = false
+        }
+        if !suppressPersistenceForSelfTest {
+            defaults.set(value, forKey: Key.copyPaste)
+        }
+        updateMenu()
     }
 
     @objc private func pickFixedTrigger(_ sender: NSMenuItem) {
@@ -2667,6 +2817,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     private func applyTriggerBinding(_ binding: TriggerBinding) {
         triggerBinding = binding
+        middlePasteSwallowUp = false
+        cancelLongPress()
         cancelPan()
         stopAllInertia()
         applyConfig()
@@ -2778,6 +2930,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         enabled = true
         panSensitivity = ScrollSpeed.defaultValue
         triggerBinding = .defaultBinding
+        copyPasteEnabled = true
+        cancelLongPress()
+        middlePasteSwallowUp = false
         applyConfig()
         persistSettings()
         stopAllInertia()
@@ -2852,6 +3007,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
         if !trusted {
             closeCaptureWindow()
+            cancelLongPress()
+            middlePasteSwallowUp = false
             cancelPan()
             stopAllInertia()
             if tap != nil { destroyTap() }
@@ -2866,6 +3023,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             }
         } else {
             closeCaptureWindow()
+            cancelLongPress()
+            middlePasteSwallowUp = false
             cancelPan()
             stopAllInertia()
             if tap != nil { destroyTap() }
@@ -2886,6 +3045,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     func setTriggerBindingForSelfTest(_ binding: TriggerBinding) {
         triggerBinding = binding
+        middlePasteSwallowUp = false
         applyConfig()
         updateMenu()
     }
@@ -2940,6 +3100,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
               type.map { String($0.rawValue) } ?? "-")
         // 禁用期间可能漏掉 up 事件，重启用后立即收尾，避免状态卡住。
         closeCaptureWindow()
+        cancelLongPress()
+        middlePasteSwallowUp = false
         cancelPan()
         stopAllInertia()
     }
@@ -3341,6 +3503,80 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         addGridPending(input.0, input.1)
     }
 
+    private func beginLeftLongPress(at point: CGPoint, timestamp: TimeInterval) {
+        cancelLongPress()
+        leftLongPress.begin(point: point, timestamp: timestamp)
+        let timer = Timer(timeInterval: CopyPasteConfig.longPressDuration,
+                          repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.longPressTimer = nil
+            self.fireLeftLongPressIfDue(now: CACurrentMediaTime())
+        }
+        timer.tolerance = 0.01
+        RunLoop.main.add(timer, forMode: .common)
+        longPressTimer = timer
+    }
+
+    private func cancelLongPress() {
+        longPressTimer?.invalidate()
+        longPressTimer = nil
+        leftLongPress.reset()
+    }
+
+    private func fireLeftLongPressIfDue(now: TimeInterval) {
+        guard copyPasteEnabled else { return }
+        guard leftLongPress.tick(now: now) else { return }
+        DebugPan.log("long press copy: post Cmd+C")
+        postCommandKey(CopyPasteConfig.copyKey)
+    }
+
+    private func postCommandKey(_ keyCode: CGKeyCode) {
+        guard let source = CGEventSource(stateID: .hidSystemState),
+              let down = CGEvent(keyboardEventSource: source,
+                                 virtualKey: keyCode,
+                                 keyDown: true),
+              let up = CGEvent(keyboardEventSource: source,
+                               virtualKey: keyCode,
+                               keyDown: false) else { return }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        SyntheticScroll.markForSynthetic(down)
+        SyntheticScroll.markForSynthetic(up)
+        postedKeyCountForSelfTest += 1
+        postedKeyForSelfTest = PostedKeyForSelfTest(keyCode: Int64(keyCode),
+                                                    flags: down.flags,
+                                                    tap: .cghidEventTap,
+                                                    marked: SyntheticScroll.isMine(down) &&
+                                                            SyntheticScroll.isMine(up))
+        guard !suppressOutputForSelfTest else { return }
+        down.post(tap: .cghidEventTap)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) {
+            up.post(tap: .cghidEventTap)
+        }
+    }
+
+    /// 已复制后的 up 被吞，用同一位置的完整左键单击折叠选区。
+    private func synthesizeLeftClick(at point: CGPoint) {
+        syntheticLeftClickCountForSelfTest += 1
+        DebugPan.log("long press copy: synthesize left click to collapse selection")
+        guard !suppressOutputForSelfTest,
+              let source = CGEventSource(stateID: .hidSystemState),
+              let down = CGEvent(mouseEventSource: source,
+                                 mouseType: .leftMouseDown,
+                                 mouseCursorPosition: point,
+                                 mouseButton: .left),
+              let up = CGEvent(mouseEventSource: source,
+                               mouseType: .leftMouseUp,
+                               mouseCursorPosition: point,
+                               mouseButton: .left) else { return }
+        SyntheticScroll.markForSynthetic(down)
+        SyntheticScroll.markForSynthetic(up)
+        down.post(tap: .cghidEventTap)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) {
+            up.post(tap: .cghidEventTap)
+        }
+    }
+
     private func handleMouse(_ event: CGEvent) -> Unmanaged<CGEvent>? {
         guard enabled else { return Unmanaged.passUnretained(event) }
 
@@ -3366,9 +3602,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             }
         }
 
-        // 左键永不拦截：不参与触发、平移、短按重放。
-        if event.type == .leftMouseDown || event.type == .leftMouseUp {
-            DebugPan.log("pass left button event (never intercepted)")
+        // 左键永不拦截；仅记录长按复制候选，事件照常放行。
+        if event.type == .leftMouseDown {
+            if copyPasteEnabled {
+                beginLeftLongPress(at: point, timestamp: timestamp)
+            }
+            DebugPan.log("pass left down (copy long-press armed=\(copyPasteEnabled))")
+            return Unmanaged.passUnretained(event)
+        }
+        if event.type == .leftMouseUp {
+            longPressTimer?.invalidate()
+            longPressTimer = nil
+            let copied = leftLongPress.release()
+            if copied && copyPasteEnabled {
+                synthesizeLeftClick(at: point)
+                return nil
+            }
+            DebugPan.log("pass left up (copy=no)")
             return Unmanaged.passUnretained(event)
         }
 
@@ -3381,6 +3631,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
         switch event.type {
         case .rightMouseDown, .otherMouseDown:
+            if event.type == .otherMouseDown,
+               button == 2,
+               copyPasteEnabled,
+               !(triggerBinding.kind == .mouse && triggerBinding.buttonNumber == 2) {
+                guard !middlePasteSwallowUp else { return nil }
+                middlePasteSwallowUp = true
+                DebugPan.log("middle paste: post Cmd+V")
+                postCommandKey(CopyPasteConfig.pasteKey)
+                return nil
+            }
             guard triggerBinding.kind == .mouse,
                   button == triggerBinding.buttonNumber else {
                 DebugPan.log("pass down button=\(button) (pan=\(panMachine.config.buttonNumber))")
@@ -3404,6 +3664,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             return Unmanaged.passUnretained(event)
 
         case .rightMouseUp, .otherMouseUp:
+            if event.type == .otherMouseUp, button == 2, middlePasteSwallowUp {
+                middlePasteSwallowUp = false
+                return nil
+            }
             guard triggerBinding.kind == .mouse,
                   button == triggerBinding.buttonNumber,
                   panMachine.isActive else {
@@ -3426,6 +3690,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
         case .leftMouseDragged:
             // 左键拖拽可提供位移，但事件本身必须原样放行。
+            if !leftLongPress.moved(to: point, rawDelta: raw) {
+                longPressTimer?.invalidate()
+                longPressTimer = nil
+            }
             if panMachine.isActive {
                 feedActivePan(point: point, raw: raw,
                               timestamp: timestamp, label: "left-drag")
@@ -3927,6 +4195,7 @@ enum SelfTest {
         testPanButtonMigration(&harness)
         testCustomTriggerCapture(&harness)
         testCustomTriggerWindow(&harness)
+        testCopyPaste(&harness)
         testLeftClickThenTriggerDrag(&harness)
         testPanTriggerButtons(&harness)
         testPanNaturalDirections(&harness)
@@ -4079,6 +4348,172 @@ enum SelfTest {
         escModel.reset()
         harness.check(escModel.pending == nil,
                       "Esc 取消：丢弃捕获，不产生配置")
+    }
+
+    private static func testCopyPaste(_ harness: inout Harness) {
+        print("\n[复制粘贴] 长按左键 / 中键 / 冲突 / 后退回归")
+        harness.check(CopyPasteConfig.longPressMs == 450 &&
+                      CopyPasteConfig.moveTolerance == 4,
+                      "长按阈值 450ms、位移阈值 4pt")
+
+        var shortPress = LeftLongPressState()
+        shortPress.begin(point: .zero, timestamp: 0)
+        harness.check(!shortPress.tick(now: 0.300) &&
+                      !shortPress.release(),
+                      "按住 300ms 松开 → 不复制")
+        var movedPress = LeftLongPressState()
+        movedPress.begin(point: .zero, timestamp: 0)
+        harness.check(!movedPress.moved(to: CGPoint(x: 5, y: 0),
+                                        rawDelta: CGSize(width: 5, height: 0)) &&
+                      !movedPress.tick(now: 0.500),
+                      "位移 5pt 取消判定")
+        var thresholdPress = LeftLongPressState()
+        thresholdPress.begin(point: .zero, timestamp: 0)
+        harness.check(thresholdPress.tick(now: 0.450) &&
+                      thresholdPress.release(),
+                      "450ms 静止触发复制")
+
+        let point = CGEvent(source: nil)?.location ?? .zero
+
+        func passed(_ result: Unmanaged<CGEvent>?, _ event: CGEvent) -> Bool {
+            result?.toOpaque() == Unmanaged.passUnretained(event).toOpaque()
+        }
+        func mouse(_ type: CGEventType, at p: CGPoint, button: CGMouseButton) -> CGEvent {
+            CGEvent(mouseEventSource: nil, mouseType: type,
+                    mouseCursorPosition: p, mouseButton: button)!
+        }
+
+        // 450ms 静止 → Cmd+C；up 被吞；补一次单击。
+        let copyDelegate = AppDelegate()
+        copyDelegate.suppressOutputForSelfTest = true
+        copyDelegate.suppressPersistenceForSelfTest = true
+        copyDelegate.setTriggerBindingForSelfTest(.defaultBinding)
+        harness.check(copyDelegate.copyPasteEnabledForSelfTest,
+                      "默认开启")
+        let copyDown = mouse(.leftMouseDown, at: point, button: .left)
+        copyDown.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        harness.check(passed(copyDelegate.handle(event: copyDown), copyDown),
+                      "左键 down 照常放行")
+        copyDelegate.fireLeftLongPressForSelfTest()
+        let copy = copyDelegate.postedKeyForSelfTest
+        harness.check(copyDelegate.postedKeyCountForSelfTest == 1 &&
+                      copy?.keyCode == 8 &&
+                      copy?.flags.contains(.maskCommand) == true &&
+                      copy?.tap == .cghidEventTap &&
+                      copy?.marked == true,
+                      "长按 450ms 发 ⌘C：keyCode 8 + Command + HID + 自识别",
+                      "count=\(copyDelegate.postedKeyCountForSelfTest) key=\(copy?.keyCode ?? -1)")
+        let copyUp = mouse(.leftMouseUp, at: point, button: .left)
+        copyUp.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        harness.check(copyDelegate.handle(event: copyUp) == nil &&
+                      copyDelegate.syntheticLeftClickCountForSelfTest == 1,
+                      "复制后的 up 被吞，并合成一次左键单击取消选区")
+
+        // 中途移动 5pt → 不复制，左键事件全放行。
+        let moveDelegate = AppDelegate()
+        moveDelegate.suppressOutputForSelfTest = true
+        moveDelegate.suppressPersistenceForSelfTest = true
+        moveDelegate.setTriggerBindingForSelfTest(.defaultBinding)
+        let moveDown = mouse(.leftMouseDown, at: point, button: .left)
+        moveDown.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        _ = moveDelegate.handle(event: moveDown)
+        let moveDrag = mouse(.leftMouseDragged,
+                             at: CGPoint(x: point.x + 5, y: point.y),
+                             button: .left)
+        moveDrag.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        moveDrag.setIntegerValueField(.mouseEventDeltaX, value: 5)
+        let moveDragPassed = passed(moveDelegate.handle(event: moveDrag), moveDrag)
+        moveDelegate.fireLeftLongPressForSelfTest()
+        let moveUp = mouse(.leftMouseUp,
+                           at: CGPoint(x: point.x + 5, y: point.y),
+                           button: .left)
+        moveUp.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        let moveUpPassed = passed(moveDelegate.handle(event: moveUp), moveUp)
+        harness.check(moveDragPassed &&
+                      moveUpPassed &&
+                      moveDelegate.postedKeyCountForSelfTest == 0 &&
+                      moveDelegate.syntheticLeftClickCountForSelfTest == 0,
+                      "移动≥4pt → 不复制、左键 drag/up 零拦截",
+                      "drag=\(moveDragPassed) up=\(moveUpPassed) keys=\(moveDelegate.postedKeyCountForSelfTest) clicks=\(moveDelegate.syntheticLeftClickCountForSelfTest)")
+
+        // 提前 0ms 松开 → 不复制。
+        let shortDelegate = AppDelegate()
+        shortDelegate.suppressOutputForSelfTest = true
+        shortDelegate.suppressPersistenceForSelfTest = true
+        shortDelegate.setTriggerBindingForSelfTest(.defaultBinding)
+        let shortDown = mouse(.leftMouseDown, at: point, button: .left)
+        shortDown.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        let shortUp = mouse(.leftMouseUp, at: point, button: .left)
+        shortUp.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        harness.check(passed(shortDelegate.handle(event: shortDown), shortDown) &&
+                      passed(shortDelegate.handle(event: shortUp), shortUp) &&
+                      shortDelegate.postedKeyCountForSelfTest == 0,
+                      "按住不足 450ms 松开 → 不复制")
+
+        // 中键单击 → Cmd+V，down/up 都吞。
+        let pasteDelegate = AppDelegate()
+        pasteDelegate.suppressOutputForSelfTest = true
+        pasteDelegate.suppressPersistenceForSelfTest = true
+        pasteDelegate.setTriggerBindingForSelfTest(.defaultBinding)
+        let middleDown = mouse(.otherMouseDown, at: point, button: .center)
+        middleDown.setIntegerValueField(.mouseEventButtonNumber, value: 2)
+        let middleUp = mouse(.otherMouseUp, at: point, button: .center)
+        middleUp.setIntegerValueField(.mouseEventButtonNumber, value: 2)
+        let middleDownResult = pasteDelegate.handle(event: middleDown)
+        let paste = pasteDelegate.postedKeyForSelfTest
+        let middleUpResult = pasteDelegate.handle(event: middleUp)
+        harness.check(middleDownResult == nil &&
+                      middleUpResult == nil &&
+                      paste?.keyCode == 9 &&
+                      paste?.flags.contains(.maskCommand) == true &&
+                      paste?.tap == .cghidEventTap &&
+                      paste?.marked == true,
+                      "中键单击 → ⌘V（keyCode 9 + Command + HID），down/up 都吞")
+
+        // 触发键=中键 → 中键粘贴禁用，走平移且无 Cmd+V。
+        pasteDelegate.resetForSelfTest()
+        pasteDelegate.setTriggerBindingForSelfTest(
+            TriggerBinding(kind: .mouse, buttonNumber: 2, keyCode: 0, modifiers: 0))
+        let conflictDown = mouse(.otherMouseDown, at: point, button: .center)
+        conflictDown.setIntegerValueField(.mouseEventButtonNumber, value: 2)
+        harness.check(pasteDelegate.handle(event: conflictDown) == nil &&
+                      pasteDelegate.isPanActiveForSelfTest &&
+                      pasteDelegate.postedKeyCountForSelfTest == 1,
+                      "触发键=中键：粘贴禁用、无 ⌘V、中键仍平移")
+        let conflictUp = mouse(.otherMouseUp, at: point, button: .center)
+        conflictUp.setIntegerValueField(.mouseEventButtonNumber, value: 2)
+        _ = pasteDelegate.handle(event: conflictUp)
+
+        // 触发键=后退3：复制/粘贴后后退键仍能平移。
+        let backDelegate = AppDelegate()
+        backDelegate.suppressOutputForSelfTest = true
+        backDelegate.suppressPersistenceForSelfTest = true
+        backDelegate.setTriggerBindingForSelfTest(
+            TriggerBinding(kind: .mouse, buttonNumber: 3, keyCode: 0, modifiers: 0))
+        let backCopyDown = mouse(.leftMouseDown, at: point, button: .left)
+        backCopyDown.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        _ = backDelegate.handle(event: backCopyDown)
+        backDelegate.fireLeftLongPressForSelfTest()
+        let backCopyUp = mouse(.leftMouseUp, at: point, button: .left)
+        backCopyUp.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        _ = backDelegate.handle(event: backCopyUp)
+        let backMiddleDown = mouse(.otherMouseDown, at: point, button: .center)
+        backMiddleDown.setIntegerValueField(.mouseEventButtonNumber, value: 2)
+        let backMiddleUp = mouse(.otherMouseUp, at: point, button: .center)
+        backMiddleUp.setIntegerValueField(.mouseEventButtonNumber, value: 2)
+        _ = backDelegate.handle(event: backMiddleDown)
+        _ = backDelegate.handle(event: backMiddleUp)
+        let backStart = mouse(.otherMouseDown, at: point, button: .center)
+        backStart.setIntegerValueField(.mouseEventButtonNumber, value: 3)
+        harness.check(backDelegate.handle(event: backStart) == nil &&
+                      backDelegate.isPanActiveForSelfTest,
+                      "复制/粘贴后，后退键3仍进入平移")
+        let backEnd = mouse(.otherMouseUp, at: point, button: .center)
+        backEnd.setIntegerValueField(.mouseEventButtonNumber, value: 3)
+        _ = backDelegate.handle(event: backEnd)
+        harness.check(!backDelegate.isPanActiveForSelfTest,
+                      "后退键松开结束平移")
+        backDelegate.resetForSelfTest()
     }
 
     private static func testLeftClickThenTriggerDrag(_ harness: inout Harness) {
@@ -5201,27 +5636,28 @@ enum SelfTest {
     }
 
     private static func testMenuAndStorage(_ harness: inout Harness) {
-        print("\n[菜单/存储] 授权项 / 顶层顺序 / 触发键固定项 / 遗留键")
+        print("\n[菜单/存储] 授权项 / 复制粘贴 / 顶层顺序 / 触发键固定项 / 遗留键")
 
         let delegate = AppDelegate()
         delegate.trustProbeOverride = { false }
         let menu = delegate.menuTreeForSelfTest()
         let visible = menu.items.filter { !$0.isSeparatorItem && !$0.isHidden }
         let titles = visible.map { $0.title }
-        harness.check(titles.count == 6 &&
+        harness.check(titles.count == 7 &&
                       titles[0] == "● 启用" &&
                       titles[1] == "辅助功能授权（未授权，点此请求…）" &&
                       titles[2] == "滚动速度" &&
-                      titles[3] == "触发键：鼠标右键" &&
-                      titles[4] == "恢复默认" &&
-                      titles[5] == "退出 Wheel Inertia",
-                      "顶层顺序：启用 / 授权 / 滚动速度 / 触发键",
+                      titles[3] == "复制粘贴" &&
+                      titles[4] == "触发键：鼠标右键" &&
+                      titles[5] == "恢复默认" &&
+                      titles[6] == "退出 Wheel Inertia",
+                      "顶层顺序：启用 / 授权 / 滚动速度 / 复制粘贴 / 触发键",
                       titles.joined(separator: " / "))
         harness.check(!titles.contains("平移设置") &&
                       !titles.contains("方向反转") &&
                       !titles.contains { $0.contains("轴锁定") },
                       "无平移设置 / 方向反转 / 轴锁定")
-        harness.check(visible.prefix(4).allSatisfy { $0.isEnabled },
+        harness.check(visible.prefix(5).allSatisfy { $0.isEnabled },
                       "顶层无禁用表头")
 
         let speed = visible[2].submenu
@@ -5231,7 +5667,15 @@ enum SelfTest {
                       "滚动速度 1.0×/0.7×/1.5×，默认 1.0× 选中",
                       speedTitles.joined(separator: ","))
 
-        let trigger = visible[3]
+        let copyPaste = visible[3]
+        let copyTitles = copyPaste.submenu?.items.map { $0.title } ?? []
+        harness.check(copyTitles == ["开", "关"] &&
+                      copyPaste.submenu?.items.count == 2 &&
+                      copyPaste.submenu?.items.first?.state == .on,
+                      "复制粘贴：2 项、默认开",
+                      copyTitles.joined(separator: " / "))
+
+        let trigger = visible[4]
         let triggerMenu = trigger.submenu
         let triggerTitles = triggerMenu?.items.map { $0.title } ?? []
         harness.check(triggerMenu?.items.count == 5 &&
@@ -5241,6 +5685,14 @@ enum SelfTest {
                       triggerTitles.joined(separator: " / "))
         harness.check(trigger.title == "触发键：鼠标右键",
                       "菜单标题默认鼠标右键")
+        delegate.setTriggerBindingForSelfTest(
+            TriggerBinding(kind: .mouse, buttonNumber: 2, keyCode: 0, modifiers: 0))
+        harness.check(copyPaste.title.contains("中键粘贴已禁用") &&
+                      copyPaste.submenu?.items.count == 2,
+                      "触发键=中键：复制粘贴菜单提示冲突")
+        delegate.setTriggerBindingForSelfTest(.defaultBinding)
+        harness.check(!copyPaste.title.contains("中键粘贴已禁用"),
+                      "恢复右键后冲突提示消失")
         harness.check(!triggerTitles.contains("鼠标左键") &&
                       !triggerTitles.contains { $0.contains("按下") },
                       "不再枚举左键/旧捕获入口")
