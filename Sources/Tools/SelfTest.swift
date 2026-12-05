@@ -87,6 +87,7 @@ enum SelfTest {
         testZoomEndedAfterIdle(&harness)
         testZoomStepPresets(&harness)
         testZoomGridConversion(&harness)
+        testZoomReverse(&harness)
         testWheelPassThroughWhenTriggerUp(&harness)
         testWheelSwallowedWhenTriggerDown(&harness)
         testSyntheticZoomNotSwallowed(&harness)
@@ -449,59 +450,84 @@ enum SelfTest {
     }
 
     private static func testZoomAccumulation(_ harness: inout Harness) {
-        print("\n[缩放] 累积 / 相位")
+        print("\n[缩放] 一格平滑多帧 / 单调递减")
         var engine = ZoomEngine()
         let first = engine.consume(wheelPoints: ZoomEngine.pointsPerGrid, at: 0)
-        let second = engine.consume(wheelPoints: ZoomEngine.pointsPerGrid, at: 0.002)
-        let third = engine.consume(wheelPoints: ZoomEngine.pointsPerGrid, at: 0.004)
-        let tick = engine.tick(at: 0.008)
-        let frames = first + second + third + tick
-        harness.check(abs((first.first?.magnification ?? 0) - 0.05) < 1e-9,
-                      "第一格 = 0.05", "\(first)")
-        harness.check(frames.first?.phase == .began && frames.last?.phase == .changed,
-                      "连续滚轮：began → changed",
-                      "\(frames)")
-        harness.check(abs(frames.reduce(0) { $0 + $1.magnification } - 0.15) < 1e-9,
-                      "连续 3 格总 magnification = 0.15",
-                      "\(frames)")
+        let frames = first + drainZoom(&engine, start: 0)
+        let values = frames.map { abs($0.magnification) }
+        let sum = values.reduce(0, +)
+        let monotonic = zip(values, values.dropFirst()).allSatisfy { $1 <= $0 + 1e-12 }
+        harness.check(frames.count >= 3,
+                      "标准 5% 一格 ≥3 帧",
+                      "\(values)")
+        harness.check(monotonic,
+                      "每帧增量单调递减",
+                      "\(values)")
+        harness.check(abs(sum - 0.05) < 1e-9,
+                      "一格总和 = 0.05",
+                      "sum=\(sum)")
+        harness.check(values.first == values.max() && values.last == values.min(),
+                      "首帧最大、末帧最小",
+                      "\(values)")
+        print("     一格 5% 前6帧: " +
+              values.prefix(6).map { String(format: "%.9f", $0) }.joined(separator: ", "))
+    }
+
+    private static func drainZoom(_ engine: inout ZoomEngine,
+                                  start: TimeInterval,
+                                  maxFrames: Int = 5000) -> [ZoomFrame] {
+        var frames: [ZoomFrame] = []
+        var now = start
+        for _ in 0..<maxFrames {
+            now += ZoomEngine.frameInterval
+            let next = engine.tick(at: now)
+            if next.isEmpty { break }
+            frames += next
+        }
+        return frames
     }
 
     private static func testZoomFrameCap(_ harness: inout Harness) {
-        print("\n[缩放] 单帧封顶 0.25")
-        var engine = ZoomEngine()
-        let first = engine.consume(wheelPoints: ZoomEngine.pointsPerGrid * 10, at: 0)
-        var total = first.reduce(0) { $0 + $1.magnification }
-        var frames = first
-        for i in 1...10 {
-            let next = engine.tick(at: Double(i) * 0.008)
-            frames += next
-            total += next.reduce(0) { $0 + $1.magnification }
-        }
-        harness.check(frames.allSatisfy { abs($0.magnification) <= 0.25 + 1e-9 },
-                      "每帧 ≤ 0.25",
-                      "\(frames.map(\.magnification))")
-        harness.check(abs(total - 0.50) < 1e-9,
-                      "10 格总量 0.50 不丢",
-                      "total=\(total)")
+        print("\n[缩放] 单帧封顶 / 连滚")
+        var five = ZoomEngine()
+        let fiveFirst = five.consume(wheelPoints: ZoomEngine.pointsPerGrid * 5, at: 0)
+        let fiveFrames = fiveFirst + drainZoom(&five, start: 0)
+        let fiveValues = fiveFrames.map { abs($0.magnification) }
+        harness.check(abs(fiveValues.reduce(0, +) - 0.25) < 1e-9 &&
+                      fiveValues.allSatisfy { $0 <= 0.15 + 1e-12 },
+                      "连滚 5 格：总和 0.25、单帧 ≤0.15",
+                      "\(fiveValues)")
+        harness.check(!fiveValues.contains { $0 == 0 },
+                      "5 格帧序列无 0 值间隔",
+                      "\(fiveValues)")
+
+        var twenty = ZoomEngine()
+        let twentyFirst = twenty.consume(wheelPoints: ZoomEngine.pointsPerGrid * 20, at: 0)
+        let twentyFrames = twentyFirst + drainZoom(&twenty, start: 0)
+        let twentyValues = twentyFrames.map { abs($0.magnification) }
+        harness.check(abs(twentyValues.reduce(0, +) - 1.0) < 1e-9 &&
+                      twentyValues.allSatisfy { $0 <= 0.15 + 1e-12 },
+                      "快速 20 格：总和 1.0、单帧 ≤0.15",
+                      "\(twentyValues)")
     }
 
     private static func testZoomStepPresets(_ harness: inout Harness) {
-        print("\n[缩放步长] 3% / 5% / 10%，封顶 3×step")
+        print("\n[缩放步长] 3% / 5% / 10%，积分总和")
         for step in ZoomStepConfig.choices {
-            var positive = ZoomEngine(stepPerGrid: step)
-            let plus = positive.consume(wheelPoints: ZoomEngine.pointsPerGrid, at: 0)
-            var negative = ZoomEngine(stepPerGrid: step)
-            let minus = negative.consume(wheelPoints: -ZoomEngine.pointsPerGrid, at: 0)
-            harness.check(abs((plus.first?.magnification ?? 0) - step) < 1e-9 &&
-                          abs((minus.first?.magnification ?? 0) + step) < 1e-9,
-                          "步长 \(Int(step * 100))%：一格 → ±\(step)",
-                          "plus=\(String(describing: plus.first)) minus=\(String(describing: minus.first))")
+            var engine = ZoomEngine(stepPerGrid: step)
+            let first = engine.consume(wheelPoints: ZoomEngine.pointsPerGrid * 3, at: 0)
+            let frames = first + drainZoom(&engine, start: 0)
+            let values = frames.map { abs($0.magnification) }
+            harness.check(abs(values.reduce(0, +) - step * 3) < 1e-9,
+                          "步长 \(Int(step * 100))%：3 格总和 = 3×step",
+                          "sum=\(values.reduce(0, +)) frames=\(values)")
         }
         var fast = ZoomEngine(stepPerGrid: 0.10)
-        let capped = fast.consume(wheelPoints: ZoomEngine.pointsPerGrid * 10, at: 0)
-        harness.check(abs((capped.first?.magnification ?? 0) - 0.30) < 1e-9,
-                      "10% 档单帧封顶 = 3 × 0.10 = 0.30",
-                      "\(String(describing: capped.first))")
+        let fastFirst = fast.consume(wheelPoints: ZoomEngine.pointsPerGrid * 10, at: 0)
+        let fastFrames = fastFirst + drainZoom(&fast, start: 0)
+        harness.check(fastFrames.allSatisfy { abs($0.magnification) <= 0.30 + 1e-9 } &&
+                      abs(fastFrames.reduce(0) { $0 + $1.magnification } - 1.0) < 1e-9,
+                      "10% 档单帧 ≤0.30，10 格总和 1.0")
     }
 
     private static func testZoomGridConversion(_ harness: inout Harness) {
@@ -518,21 +544,52 @@ enum SelfTest {
     }
 
     private static func testZoomEndedAfterIdle(_ harness: inout Harness) {
-        print("\n[缩放] 停 100ms 发 ended")
+        print("\n[缩放] 停 100ms 发 ended / 新滚动重新 began")
         var engine = ZoomEngine()
         let began = engine.consume(wheelPoints: ZoomEngine.pointsPerGrid, at: 0)
+        let frames = drainZoom(&engine, start: 0)
         let beforeIdle = engine.flush(at: 0.099)
         let ended = engine.flush(at: 0.100)
         let repeatFlush = engine.flush(at: 0.200)
-        harness.check(!began.isEmpty && beforeIdle.isEmpty,
+        harness.check(!began.isEmpty && frames.count >= 2,
+                      "首帧后继续流式输出",
+                      "\(began + frames)")
+        harness.check(beforeIdle.isEmpty,
                       "100ms 前不发 ended",
-                      "began=\(began) before=\(beforeIdle)")
+                      "\(beforeIdle)")
         harness.check(ended.count == 1 && ended.first?.phase == .ended,
                       "idle 100ms 发一帧 ended",
                       "\(ended)")
         harness.check(repeatFlush.isEmpty && !engine.isActive,
                       "重复 flush 不再产出",
                       "\(repeatFlush)")
+        let afterEnded = engine.consume(wheelPoints: ZoomEngine.pointsPerGrid, at: 0.2)
+        harness.check(afterEnded.first?.phase == .began,
+                      "ended 后新滚轮重新 began",
+                      "\(afterEnded)")
+
+        var mid = ZoomEngine()
+        _ = mid.consume(wheelPoints: ZoomEngine.pointsPerGrid, at: 0)
+        _ = drainZoom(&mid, start: 0)
+        let more = mid.consume(wheelPoints: ZoomEngine.pointsPerGrid, at: 0.09)
+        let moreFrames = more + drainZoom(&mid, start: 0.09)
+        harness.check(moreFrames.first?.phase == .changed,
+                      "ended 前新滚轮保持 changed，不重发 began",
+                      "\(moreFrames.prefix(3))")
+    }
+
+    private static func testZoomReverse(_ harness: inout Harness) {
+        print("\n[缩放] 反向累计净值")
+        var engine = ZoomEngine()
+        var frames = engine.consume(wheelPoints: ZoomEngine.pointsPerGrid * 3, at: 0)
+        frames += engine.consume(wheelPoints: -ZoomEngine.pointsPerGrid * 2, at: 0.001)
+        frames += drainZoom(&engine, start: 0.001)
+        let values = frames.map(\.magnification)
+        harness.check(abs(values.reduce(0, +) - 0.05) < 1e-9,
+                      "先 +3 格再 -2 格，净值 +0.05",
+                      "sum=\(values.reduce(0, +))")
+        harness.check(values.contains { $0 > 0 } && values.contains { $0 < 0 },
+                      "符号切换自然")
     }
 
     private static func testWheelPassThroughWhenTriggerUp(_ harness: inout Harness) {
@@ -568,8 +625,8 @@ enum SelfTest {
                       "右键按住：滚轮事件被吞")
         harness.check(delegate.zoomFrameCountForTesting == 1 &&
                       delegate.lastZoomFrameForTesting?.phase == .began &&
-                      abs((delegate.lastZoomFrameForTesting?.magnification ?? 0) - 0.05) < 1e-9,
-                      "一帧 began，一格 = 0.05",
+                      abs((delegate.lastZoomFrameForTesting?.magnification ?? 0) - 0.0175) < 1e-9,
+                      "首帧 began = 0.05 × 0.35",
                       "\(String(describing: delegate.lastZoomFrameForTesting))")
         let up = CGEvent(mouseEventSource: nil, mouseType: .rightMouseUp,
                          mouseCursorPosition: .zero, mouseButton: .right)!
