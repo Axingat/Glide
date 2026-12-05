@@ -1,3 +1,4 @@
 Wheel Inertia.app/
 .DS_Store
 *.o
+.build/

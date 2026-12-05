@@ -15,16 +15,29 @@
 open "Wheel Inertia.app"
 ```
 
-产物：`Wheel Inertia.app`（ad-hoc 签名）。可单独验证：
+产物：`Wheel Inertia.app`（ad-hoc 签名）+ `.build/WheelInertiaSelfTest`。
+`Tools/` 只编译进测试二进制，发布 `.app` 不含 CLI/harness 符号。
 
 ```sh
 plutil -lint Info.plist
 codesign -dv "Wheel Inertia.app"
-"Wheel Inertia.app/Contents/MacOS/WheelInertia" --self-test
-"Wheel Inertia.app/Contents/MacOS/WheelInertia" --pan-harness
+./.build/WheelInertiaSelfTest --self-test
+./.build/WheelInertiaSelfTest --pan-harness
 ```
 
-`--self-test` 只跑纯逻辑（平移状态机、目标策略矩阵、主导轴锁定、两轴惯性、触发键捕获模型、菜单/迁移、滚轮零处理），不创建窗口，不需要辅助功能权限。`--pan-harness` 用透明测试窗口里的 `NSScrollView`，把 `PanMachine` 产生的真实水平/垂直事件直接投进去，对「不在末端 / 已到 maxX」做对比，并把光标 warp 到屏幕右缘构造 location 固定、raw delta 非零的拖动；还对比“自由 vs horizontalOnly”的水平带抖动 y 漂移；同样不需要辅助功能权限。
+`--self-test` 只跑纯逻辑（平移状态机、目标策略矩阵、主导轴锁定、两轴惯性、触发键捕获/复制粘贴、日志、appKey 缓存、Settings 迁移、滚轮零处理），不创建窗口，不需要辅助功能权限。`--pan-harness` 用透明测试窗口里的 `NSScrollView`，把 `PanMachine` 产生的真实水平/垂直事件直接投进去，对「不在末端 / 已到 maxX」做对比，并把光标 warp 到屏幕右缘构造 location 固定、raw delta 非零的拖动；还对比“自由 vs horizontalOnly”的水平带抖动 y 漂移；同样不需要辅助功能权限。
+
+### 源码目录
+
+```text
+Sources/App/      AppDelegate 生命周期/组装 + 生产入口
+Sources/Core/     Physics / PanMachine / Settings / SettingsStore / 日志缓冲
+Sources/Input/    EventTap / SyntheticEvents / DebugLog
+Sources/Probe/    ScrollProbe / AppKeyCache / Prewarm
+Sources/Actions/  CopyPaste / TriggerCapture / TriggerBinding
+Sources/UI/       MenuBar / CaptureWindow / StatusItem
+Sources/Tools/    CLI / PanHarness / SelfTest（不进入 .app）
+```
 
 ## 辅助功能权限
 
@@ -105,7 +118,7 @@ codesign -dv "Wheel Inertia.app"
   - `both` / 探测失败 / 超时：走主导轴逻辑——累计 6 pt 后锁主轴，锁定前不发；次轴一律 0；每个事件次轴 >1.5×主轴且连续 3 个事件才切换。
   - `none`（无滚动条、无限画布、自绘滚动）：自由两轴都发，不限制斜移。
   - `rangeUnknown`（有 AXScrollArea 但 AX 没有 scrollbar/range，Orca/Electron 常见）：按自由两轴处理。
-  - **发送只有一条路径**：`continuous=1`、`scrollPhase=0`、`momentumPhase=0`、8ms、像素 point + fixed；不再有手势/相位模式。
+  - **发送只有一条路径**：`continuous=1`、不写 scroll/momentum phase 字段、8ms、像素 point + fixed；只有无相位一条发送路径。
   - 拖动阶段由固定 **8ms** timer 排空，每轴每 tick 最多 10pt（约 1250pt/s），超出部分结转；27pt 拆成 10 + 10 + 7，不并帧、不丢，第一个输入立即出首 tick。
   - **松手后动量不走队列、不受 10pt/tick 限制**：每 8ms 直接发 `v × dt`（亚像素交给 fixed），v 单调衰减；松手时把未发完的拖动积压折算进初速（`v0 = 拖动速度 + backlog/8ms`），初速固定封顶 8000pt/s。
   - 非自由模式**一帧只发一个轴**；锁定轴的次轴位移直接丢弃不 flush；`none`/`rangeUnknown` 才双轴同帧，并各自限速。切轴日志：`axis switch horizontal→vertical reason=...`。
@@ -118,27 +131,25 @@ codesign -dv "Wheel Inertia.app"
 
 ## 诊断：侧键平移到底发没发、Finder 收没收到
 
-### 日志（默认写盘）
+### 日志（默认关闭）
 
-每次启动都会写 `/tmp/wheel-inertia-debug-pan.log`，不需要特殊参数；`--debug-pan` 只是额外打到 stdout。
+只有 `--debug-pan` 才开启；默认 `DebugPan.log` 先判开关，不构造字符串、不写盘。开启后内存环形缓冲 4096 行，专用串行队列每 250ms 批量写 `/tmp/wheel-inertia-debug-pan.log`，文件上限 5MB，超出截断。
 
 ```sh
-pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'; open "Wheel Inertia.app"; tail -f /tmp/wheel-inertia-debug-pan.log
+pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'
+open "Wheel Inertia.app" --args --debug-pan
+tail -f /tmp/wheel-inertia-debug-pan.log
 ```
 
-- 首行打印 `ax=` / `post=` / `natural=` / `axisLock=` / `speed=` / 触发键；确认 `ax=true` 且 `post=true`（ad-hoc 重建后授权可能失效）。`axisLock=target` 时还会打印 AX 探测结果/耗时/缓存。
-- 每帧 emit 行包含 `emit wheelGrid axis=... delta=... continuous=1 point/fixed... scrollPhase=0 momentumPhase=0 dt=...`；另有 `axis switch ... reason=...`、`pan start axisLock=...`、`grid tick`、首个 action 耗时、`probe prewarm ...`。
-- 拖动时打印光标 `point=(x,y)` 与 `raw=(x,y)`（`kCGMouseEventDeltaX/Y` 原始相对位移）、`swallow down/up/drag button=`。
-- 在 Finder 列视图末端复现时，日志能直接分开：
-  - 有 `emit wheelGrid axis=horizontal ... point2=负`（自然=0 右拖）但 Finder 不动 → 事件已发，末端边界；
-  - 没有 emit → 我们没发/没凑出像素；
-  - 不在末端也不动 → 目标 App 不接受这类合成事件。
+- 首行打印 `ax=` / `post=` / `natural=` / `axisLock=` / `speed=` / 触发键；确认 `ax=true` 且 `post=true`（ad-hoc 重建后授权可能失效）。
+- 默认只记语义事件：tap 重建、probe 结果、copy/paste 触发、动量异常、配置变更；不记每帧 emit、不记每次 mouse move。
+- 每个滑动手势只保留低频率的 probe/axis 摘要，不再打印 `emit wheelGrid` / `grid tick`。
 
 ### `--probe`（AX 目标探测）
 
 ```sh
-"Wheel Inertia.app/Contents/MacOS/WheelInertia" --probe
-"Wheel Inertia.app/Contents/MacOS/WheelInertia" --probe --at 600,400
+./.build/WheelInertiaSelfTest --probe
+./.build/WheelInertiaSelfTest --probe --at 600,400
 ```
 
 输出光标下元素链、`kAXHorizontalScrollBarAttribute` / `kAXVerticalScrollBarAttribute`、`AXScrollBar` 的 orientation、最终 `horizontalOnly / verticalOnly / both / none / rangeUnknown`、耗时和缓存命中。没有 scrollbar 但有 `AXScrollArea` 时记为 `rangeUnknown`，链上会标 `rangeUnknown=yes`。需要辅助功能授权；探测在后台队列，主事件 tap 不等待 AX。诊断日志会打印缓存/默认判定耗时、首个 action 耗时和 probe 完成耗时。
@@ -146,7 +157,7 @@ pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'; open "Wheel Inertia.ap
 ### `--pan-harness`
 
 ```sh
-"Wheel Inertia.app/Contents/MacOS/WheelInertia" --pan-harness
+./.build/WheelInertiaSelfTest --pan-harness
 ```
 
 输出 `NSScrollView` 的 `contentView.bounds.origin.x`：不在末端时右/左拖都移动；滚到 `maxX`（3700）后继续往右，`origin.x` 会越界（橡皮筋），往左则离开末端。每个用例使用独立的透明窗口，不读辅助功能权限。
@@ -157,7 +168,7 @@ pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'; open "Wheel Inertia.ap
 
 ## 物理模型（只作用于平移）
 
-- 发送只有一条路径：`continuous=1`、`scrollPhase=0`、`momentumPhase=0`，8ms 一帧；不再发送任何手势相位。
+- 发送只有一条路径：`continuous=1`、不写 scroll/momentum phase 字段，8ms 一帧；不再发送任何手势相位。
 - 拖动阶段：每轴每 tick 最多 10pt，余量结转；亚像素用 `fixed=points*65536/10`，`point` 取整。
 - 松手时每个轴各自启动 `InertiaEngine`：
   - 速度单位 **pt/ms**；指数衰减 `v ← v × rate^dt`，位移 `Δ = v × (rate^dt − 1) / ln(rate)`。

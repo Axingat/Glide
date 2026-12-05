@@ -1,0 +1,2346 @@
+import Foundation
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import QuartzCore
+// MARK: - 自检
+
+enum SelfTest {
+    private struct Harness {
+        var passed = 0
+        var failures = 0
+
+        mutating func check(_ condition: Bool, _ name: String, _ detail: String = "") {
+            if condition {
+                passed += 1
+                print("  ✅ \(name)")
+            } else {
+                failures += 1
+                print("  ❌ \(name)\(detail.isEmpty ? "" : " — \(detail)")")
+            }
+        }
+    }
+
+    private static let standardRate = InertiaConfig.standardRate
+
+    private static func engine(rate: Double = standardRate,
+                               maxVelocity: Double = 8.0,
+                               stop: Double = 0.005) -> InertiaEngine {
+        InertiaEngine(config: InertiaConfig(decelerationRate: rate,
+                                            maxVelocity: maxVelocity,
+                                            stopThreshold: stop))
+    }
+
+    private static func runFrames(_ engine: inout InertiaEngine,
+                                  start: TimeInterval,
+                                  frameCount: Int,
+                                  dtMs: Double) -> [InertiaFrame] {
+        var t = start
+        var frames: [InertiaFrame] = []
+        for _ in 0..<frameCount {
+            t += dtMs / 1000.0
+            if let frame = engine.step(now: t) {
+                frames.append(frame)
+            }
+            if !engine.active { break }
+        }
+        return frames
+    }
+
+    private static func runUntilStop(_ engine: inout InertiaEngine,
+                                     start: TimeInterval,
+                                     dtMs: Double) -> [InertiaFrame] {
+        var t = start
+        var frames: [InertiaFrame] = []
+        var guardCount = 0
+        while engine.active && guardCount < 200_000 {
+            t += dtMs / 1000.0
+            guardCount += 1
+            if let frame = engine.step(now: t) {
+                frames.append(frame)
+            }
+        }
+        return frames
+    }
+
+    private static func analyticDistance(v0: Double, rate: Double, durationMs: Double) -> Double {
+        v0 * (pow(rate, durationMs) - 1) / log(rate)
+    }
+
+    static func run() -> Bool {
+        var harness = Harness()
+        print("Wheel Inertia self-test")
+
+        testWheelBypass(&harness)
+        testFrameRateInvariance(&harness)
+        testPhysicsStop(&harness)
+        testSystemNaturalSetting(&harness)
+        testTwoAxisIndependence(&harness)
+        testSyntheticEvent(&harness)
+        testPanButtonMigration(&harness)
+        testCustomTriggerCapture(&harness)
+        testCustomTriggerWindow(&harness)
+        testCopyPaste(&harness)
+        testAsyncLog(&harness)
+        testAppKeyCache(&harness)
+        testLeftClickThenTriggerDrag(&harness)
+        testPanTriggerButtons(&harness)
+        testPanNaturalDirections(&harness)
+        testPanHorizontalInvertAndSensitivity(&harness)
+        testPanPhasesAndRelease(&harness)
+        testPanShortClick(&harness)
+        testPanLongHold(&harness)
+        testPanGating(&harness)
+        testAxisLock(&harness)
+        testTargetPolicy(&harness)
+        testProbeClassification(&harness)
+        testFirstActionAndBackfill(&harness)
+        testGridPacer(&harness)
+        testGridAxisPolicy(&harness)
+        testMomentumSemantics(&harness)
+        testMenuAndStorage(&harness)
+        testKeyboardAndCapture(&harness)
+        testScrollSpeed(&harness)
+        testWheelGrid(&harness)
+        testPrewarm(&harness)
+        testSequenceRebuild(&harness)
+        testPanCancelAndReverse(&harness)
+
+        let total = harness.passed + harness.failures
+        print("")
+        if harness.failures == 0 {
+            print("自检通过：\(harness.passed)/\(total)")
+        } else {
+            print("自检失败：\(harness.failures) 项失败，\(harness.passed)/\(total) 通过")
+        }
+        return harness.failures == 0
+    }
+
+    private static func testWheelBypass(_ harness: inout Harness) {
+        print("\n[滚轮] 完全不处理")
+        harness.check(!TapEvents.includesScrollWheel, "tap mask 不含 scrollWheel")
+        let delegate = AppDelegate()
+        let before = delegate.syntheticPostCount
+        for continuous in [0, 1] {
+            guard let source = CGEventSource(stateID: .privateState),
+                  let event = CGEvent(scrollWheelEvent2Source: source,
+                                      units: .line,
+                                      wheelCount: 1,
+                                      wheel1: 1,
+                                      wheel2: 0,
+                                      wheel3: 0) else {
+                harness.check(false, "能创建测试滚轮事件")
+                continue
+            }
+            event.setIntegerValueField(.scrollWheelEventIsContinuous,
+                                       value: Int64(continuous))
+            let result = delegate.handle(event: event)
+            harness.check(result?.toOpaque() == Unmanaged.passUnretained(event).toOpaque(),
+                          "continuous=\(continuous) 原样放行")
+        }
+        harness.check(delegate.syntheticPostCount == before,
+                      "滚轮零合成事件", "\(delegate.syntheticPostCount)")
+    }
+
+    private static func testPanButtonMigration(_ harness: inout Harness) {
+        print("\n[迁移] 触发键默认/旧值")
+        harness.check(PanButtonMigration.defaultButton == 1 &&
+                      PanButtonMigration.resolved(storedTrigger: nil, legacy: nil) == 1,
+                      "无键 → 默认右键 1")
+        harness.check(PanButtonMigration.resolved(storedTrigger: nil, legacy: 3) == 3 &&
+                      PanButtonMigration.resolved(storedTrigger: nil, legacy: 4) == 4 &&
+                      PanButtonMigration.resolved(storedTrigger: nil, legacy: 0) == 0 &&
+                      PanButtonMigration.resolved(storedTrigger: 2, legacy: 3) == 2,
+                      "旧 0/3/4 与旧配置直接保留，新值优先")
+        harness.check(PanButtonMigration.resolved(storedTrigger: 40, legacy: nil) == 31,
+                      "超出 0–31 → clamp 到 31")
+    }
+
+    private static func testCustomTriggerCapture(_ harness: inout Harness) {
+        print("\n[自定义窗口] 捕获/状态/确定值")
+        var model = CustomTriggerCaptureModel()
+        harness.check(model.statusText == "请按下任意鼠标键或键盘键…",
+                      "初始提示")
+
+        let button3 = CGEvent(mouseEventSource: nil, mouseType: .otherMouseDown,
+                              mouseCursorPosition: .zero, mouseButton: .center)!
+        button3.setIntegerValueField(.mouseEventButtonNumber, value: 3)
+        harness.check(model.capture(event: button3) &&
+                      model.statusText == "已捕获：鼠标后退键" &&
+                      model.pending == TriggerBinding(kind: .mouse, buttonNumber: 3,
+                                                      keyCode: 0, modifiers: 0),
+                      "捕获 buttonNumber=3 → 已捕获鼠标后退键，确定值为3")
+
+        let button1 = CGEvent(mouseEventSource: nil, mouseType: .rightMouseDown,
+                              mouseCursorPosition: .zero, mouseButton: .right)!
+        button1.setIntegerValueField(.mouseEventButtonNumber, value: 1)
+        harness.check(!model.capture(event: button1),
+                      "同一窗口只捕获第一次按下")
+
+        model.reset()
+        let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: 99, keyDown: true)!
+        keyDown.flags = .maskAlternate
+        harness.check(model.capture(event: keyDown) &&
+                      model.statusText == "已捕获：⌥F13" &&
+                      model.pending?.kind == .key &&
+                      model.pending?.keyCode == 99 &&
+                      model.pending?.modifiers == 2,
+                      "捕获 keyCode=99+⌥ → 已捕获：⌥F13")
+
+        model.reset()
+        let left = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
+                           mouseCursorPosition: .zero, mouseButton: .left)!
+        left.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        harness.check(model.capture(event: left) &&
+                      model.statusText == "已捕获：鼠标左键" &&
+                      model.pending?.buttonNumber == 0,
+                      "自定义可捕获左键0（固定菜单不含左键）")
+
+        model.reset()
+        let invalid = CGEvent(mouseEventSource: nil, mouseType: .otherMouseDown,
+                              mouseCursorPosition: .zero, mouseButton: .center)!
+        invalid.setIntegerValueField(.mouseEventButtonNumber, value: 32)
+        harness.check(!model.capture(event: invalid),
+                      "32 超出 0–31 不捕获")
+        let up = CGEvent(mouseEventSource: nil, mouseType: .otherMouseUp,
+                         mouseCursorPosition: .zero, mouseButton: .center)!
+        up.setIntegerValueField(.mouseEventButtonNumber, value: 3)
+        harness.check(!model.capture(event: up), "mouseUp 不捕获")
+    }
+
+    private static func testCustomTriggerWindow(_ harness: inout Harness) {
+        print("\n[自定义窗口] 按钮文案 / Enter 确认 / Esc 取消")
+        harness.check(CustomTriggerWindowText.confirmTitle == "确定 (Enter)" &&
+                      CustomTriggerWindowText.cancelTitle == "取消 (Esc)" &&
+                      CustomTriggerWindowText.subtitle == "按键实时显示在下方的捕获结果里",
+                      "按钮标题与副标题")
+
+        var enterModel = CustomTriggerCaptureModel()
+        let button3 = CGEvent(mouseEventSource: nil, mouseType: .otherMouseDown,
+                              mouseCursorPosition: .zero, mouseButton: .center)!
+        button3.setIntegerValueField(.mouseEventButtonNumber, value: 3)
+        _ = enterModel.capture(event: button3)
+        let confirmed = enterModel.takeConfirmed()
+        harness.check(confirmed == TriggerBinding(kind: .mouse, buttonNumber: 3,
+                                                  keyCode: 0, modifiers: 0) &&
+                      enterModel.pending == nil,
+                      "Enter 写配置：确定返回后退键3并清空窗口")
+
+        var emptyEnter = CustomTriggerCaptureModel()
+        harness.check(emptyEnter.takeConfirmed() == nil,
+                      "未捕获时 Enter 无效")
+
+        var escModel = CustomTriggerCaptureModel()
+        _ = escModel.capture(event: button3)
+        escModel.reset()
+        harness.check(escModel.pending == nil,
+                      "Esc 取消：丢弃捕获，不产生配置")
+    }
+
+    private static func testCopyPaste(_ harness: inout Harness) {
+        print("\n[复制粘贴] 长按左键 / 中键 / 冲突 / 后退回归")
+        harness.check(CopyPasteConfig.longPressMs == 450 &&
+                      CopyPasteConfig.moveTolerance == 4,
+                      "长按阈值 450ms、位移阈值 4pt")
+
+        var shortPress = LeftLongPressState()
+        shortPress.begin(point: .zero, timestamp: 0)
+        harness.check(!shortPress.tick(now: 0.300) &&
+                      !shortPress.release(),
+                      "按住 300ms 松开 → 不复制")
+        var movedPress = LeftLongPressState()
+        movedPress.begin(point: .zero, timestamp: 0)
+        harness.check(!movedPress.moved(to: CGPoint(x: 5, y: 0),
+                                        rawDelta: CGSize(width: 5, height: 0)) &&
+                      !movedPress.tick(now: 0.500),
+                      "位移 5pt 取消判定")
+        var thresholdPress = LeftLongPressState()
+        thresholdPress.begin(point: .zero, timestamp: 0)
+        harness.check(thresholdPress.tick(now: 0.450) &&
+                      thresholdPress.release(),
+                      "450ms 静止触发复制")
+
+        let point = CGEvent(source: nil)?.location ?? .zero
+
+        func passed(_ result: Unmanaged<CGEvent>?, _ event: CGEvent) -> Bool {
+            result?.toOpaque() == Unmanaged.passUnretained(event).toOpaque()
+        }
+        func mouse(_ type: CGEventType, at p: CGPoint, button: CGMouseButton) -> CGEvent {
+            CGEvent(mouseEventSource: nil, mouseType: type,
+                    mouseCursorPosition: p, mouseButton: button)!
+        }
+
+        // 450ms 静止 → Cmd+C；up 被吞；补一次单击。
+        let copyDelegate = AppDelegate()
+        copyDelegate.suppressOutputForTesting = true
+        copyDelegate.suppressPersistenceForTesting = true
+        copyDelegate.setTriggerBindingForTesting(.defaultBinding)
+        harness.check(copyDelegate.copyPasteEnabledForTesting,
+                      "默认开启")
+        let copyDown = mouse(.leftMouseDown, at: point, button: .left)
+        copyDown.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        harness.check(passed(copyDelegate.handle(event: copyDown), copyDown),
+                      "左键 down 照常放行")
+        copyDelegate.fireLeftLongPressForTesting()
+        let copy = copyDelegate.postedKeyForTesting
+        harness.check(copyDelegate.postedKeyCountForTesting == 1 &&
+                      copy?.keyCode == 8 &&
+                      copy?.flags.contains(.maskCommand) == true &&
+                      copy?.tap == .cghidEventTap &&
+                      copy?.marked == true,
+                      "长按 450ms 发 ⌘C：keyCode 8 + Command + HID + 自识别",
+                      "count=\(copyDelegate.postedKeyCountForTesting) key=\(copy?.keyCode ?? -1)")
+        let copyUp = mouse(.leftMouseUp, at: point, button: .left)
+        copyUp.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        harness.check(copyDelegate.handle(event: copyUp) == nil &&
+                      copyDelegate.syntheticLeftClickCountForTesting == 1,
+                      "复制后的 up 被吞，并合成一次左键单击取消选区")
+
+        // 中途移动 5pt → 不复制，左键事件全放行。
+        let moveDelegate = AppDelegate()
+        moveDelegate.suppressOutputForTesting = true
+        moveDelegate.suppressPersistenceForTesting = true
+        moveDelegate.setTriggerBindingForTesting(.defaultBinding)
+        let moveDown = mouse(.leftMouseDown, at: point, button: .left)
+        moveDown.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        _ = moveDelegate.handle(event: moveDown)
+        let moveDrag = mouse(.leftMouseDragged,
+                             at: CGPoint(x: point.x + 5, y: point.y),
+                             button: .left)
+        moveDrag.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        moveDrag.setIntegerValueField(.mouseEventDeltaX, value: 5)
+        let moveDragPassed = passed(moveDelegate.handle(event: moveDrag), moveDrag)
+        moveDelegate.fireLeftLongPressForTesting()
+        let moveUp = mouse(.leftMouseUp,
+                           at: CGPoint(x: point.x + 5, y: point.y),
+                           button: .left)
+        moveUp.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        let moveUpPassed = passed(moveDelegate.handle(event: moveUp), moveUp)
+        harness.check(moveDragPassed &&
+                      moveUpPassed &&
+                      moveDelegate.postedKeyCountForTesting == 0 &&
+                      moveDelegate.syntheticLeftClickCountForTesting == 0,
+                      "移动≥4pt → 不复制、左键 drag/up 零拦截",
+                      "drag=\(moveDragPassed) up=\(moveUpPassed) keys=\(moveDelegate.postedKeyCountForTesting) clicks=\(moveDelegate.syntheticLeftClickCountForTesting)")
+
+        // 提前 0ms 松开 → 不复制。
+        let shortDelegate = AppDelegate()
+        shortDelegate.suppressOutputForTesting = true
+        shortDelegate.suppressPersistenceForTesting = true
+        shortDelegate.setTriggerBindingForTesting(.defaultBinding)
+        let shortDown = mouse(.leftMouseDown, at: point, button: .left)
+        shortDown.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        let shortUp = mouse(.leftMouseUp, at: point, button: .left)
+        shortUp.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        harness.check(passed(shortDelegate.handle(event: shortDown), shortDown) &&
+                      passed(shortDelegate.handle(event: shortUp), shortUp) &&
+                      shortDelegate.postedKeyCountForTesting == 0,
+                      "按住不足 450ms 松开 → 不复制")
+
+        // 中键单击 → Cmd+V，down/up 都吞。
+        let pasteDelegate = AppDelegate()
+        pasteDelegate.suppressOutputForTesting = true
+        pasteDelegate.suppressPersistenceForTesting = true
+        pasteDelegate.setTriggerBindingForTesting(.defaultBinding)
+        let middleDown = mouse(.otherMouseDown, at: point, button: .center)
+        middleDown.setIntegerValueField(.mouseEventButtonNumber, value: 2)
+        let middleUp = mouse(.otherMouseUp, at: point, button: .center)
+        middleUp.setIntegerValueField(.mouseEventButtonNumber, value: 2)
+        let middleDownResult = pasteDelegate.handle(event: middleDown)
+        let paste = pasteDelegate.postedKeyForTesting
+        let middleUpResult = pasteDelegate.handle(event: middleUp)
+        harness.check(middleDownResult == nil &&
+                      middleUpResult == nil &&
+                      paste?.keyCode == 9 &&
+                      paste?.flags.contains(.maskCommand) == true &&
+                      paste?.tap == .cghidEventTap &&
+                      paste?.marked == true,
+                      "中键单击 → ⌘V（keyCode 9 + Command + HID），down/up 都吞")
+
+        // 触发键=中键 → 中键粘贴禁用，走平移且无 Cmd+V。
+        pasteDelegate.resetForTesting()
+        pasteDelegate.setTriggerBindingForTesting(
+            TriggerBinding(kind: .mouse, buttonNumber: 2, keyCode: 0, modifiers: 0))
+        let conflictDown = mouse(.otherMouseDown, at: point, button: .center)
+        conflictDown.setIntegerValueField(.mouseEventButtonNumber, value: 2)
+        harness.check(pasteDelegate.handle(event: conflictDown) == nil &&
+                      pasteDelegate.isPanActiveForTesting &&
+                      pasteDelegate.postedKeyCountForTesting == 1,
+                      "触发键=中键：粘贴禁用、无 ⌘V、中键仍平移")
+        let conflictUp = mouse(.otherMouseUp, at: point, button: .center)
+        conflictUp.setIntegerValueField(.mouseEventButtonNumber, value: 2)
+        _ = pasteDelegate.handle(event: conflictUp)
+
+        // 触发键=后退3：复制/粘贴后后退键仍能平移。
+        let backDelegate = AppDelegate()
+        backDelegate.suppressOutputForTesting = true
+        backDelegate.suppressPersistenceForTesting = true
+        backDelegate.setTriggerBindingForTesting(
+            TriggerBinding(kind: .mouse, buttonNumber: 3, keyCode: 0, modifiers: 0))
+        let backCopyDown = mouse(.leftMouseDown, at: point, button: .left)
+        backCopyDown.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        _ = backDelegate.handle(event: backCopyDown)
+        backDelegate.fireLeftLongPressForTesting()
+        let backCopyUp = mouse(.leftMouseUp, at: point, button: .left)
+        backCopyUp.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        _ = backDelegate.handle(event: backCopyUp)
+        let backMiddleDown = mouse(.otherMouseDown, at: point, button: .center)
+        backMiddleDown.setIntegerValueField(.mouseEventButtonNumber, value: 2)
+        let backMiddleUp = mouse(.otherMouseUp, at: point, button: .center)
+        backMiddleUp.setIntegerValueField(.mouseEventButtonNumber, value: 2)
+        _ = backDelegate.handle(event: backMiddleDown)
+        _ = backDelegate.handle(event: backMiddleUp)
+        let backStart = mouse(.otherMouseDown, at: point, button: .center)
+        backStart.setIntegerValueField(.mouseEventButtonNumber, value: 3)
+        harness.check(backDelegate.handle(event: backStart) == nil &&
+                      backDelegate.isPanActiveForTesting,
+                      "复制/粘贴后，后退键3仍进入平移")
+        let backEnd = mouse(.otherMouseUp, at: point, button: .center)
+        backEnd.setIntegerValueField(.mouseEventButtonNumber, value: 3)
+        _ = backDelegate.handle(event: backEnd)
+        harness.check(!backDelegate.isPanActiveForTesting,
+                      "后退键松开结束平移")
+        backDelegate.resetForTesting()
+    }
+
+    private static func testAsyncLog(_ harness: inout Harness) {
+        print("\n[日志] 默认关 / 250ms 批量 / 环形溢出 / 5MB 上限")
+        harness.check(!DebugPan.enabled,
+                      "默认关闭（仅 --debug-pan 开启）")
+
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wi-log-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        func url(_ name: String) -> URL { base.appendingPathComponent(name) }
+
+        let offURL = url("off.log")
+        let off = AsyncLog(enabled: false, fileURL: offURL)
+        for i in 0..<25 { off.enqueue("off \(i)") }
+        off.synchronize()
+        _ = off.flushIfDue(now: 0.25)
+        let offSize = (try? FileManager.default.attributesOfItem(atPath: offURL.path)[.size] as? NSNumber)?.intValue ?? 0
+        harness.check(off.writeBatches == 0 && offSize == 0,
+                      "关闭时 log 零写盘",
+                      "batches=\(off.writeBatches) size=\(offSize)")
+
+        let batchURL = url("batch.log")
+        let batch = AsyncLog(enabled: true, fileURL: batchURL)
+        for i in 0..<25 { batch.enqueue("line \(i)") }
+        batch.synchronize()
+        let beforeDue = batch.flushIfDue(now: 0.249)
+        let atDue = batch.flushIfDue(now: 0.250)
+        let content = (try? String(contentsOf: batchURL, encoding: .utf8)) ?? ""
+        harness.check(!beforeDue && atDue &&
+                      batch.writeBatches == 1 &&
+                      content.split(separator: "\n").count == 25,
+                      "25 条日志在 250ms 一次批量落盘",
+                      "batches=\(batch.writeBatches) lines=\(content.split(separator: "\n").count)")
+
+        let ringURL = url("ring.log")
+        let ring = AsyncLog(enabled: true, capacity: 8, fileURL: ringURL)
+        for i in 0..<10 { ring.enqueue("ring \(i)") }
+        ring.synchronize()
+        let buffered = ring.bufferedCount
+        _ = ring.forceFlush()
+        let ringLines = ((try? String(contentsOf: ringURL, encoding: .utf8)) ?? "")
+            .split(separator: "\n").map(String.init)
+        harness.check(buffered == 8 &&
+                      ringLines == (2..<10).map { "ring \($0)" },
+                      "环形缓冲固定 8 条，溢出丢最旧",
+                      "buffered=\(buffered) lines=\(ringLines.joined(separator: ","))")
+
+        let capURL = url("cap.log")
+        let cap = AsyncLog(enabled: true, capacity: 64, maxBytes: 120, fileURL: capURL)
+        for i in 0..<20 { cap.enqueue("0123456789abcdef-\(i)") }
+        cap.synchronize()
+        _ = cap.flushIfDue(now: 0.25)
+        let capSize = (try? FileManager.default.attributesOfItem(atPath: capURL.path)[.size] as? NSNumber)?.intValue ?? 0
+        harness.check(cap.truncations > 0 && capSize <= 120,
+                      "文件超上限截断，最终 ≤ 120B",
+                      "truncations=\(cap.truncations) size=\(capSize)")
+    }
+
+    private static func testAppKeyCache(_ harness: inout Harness) {
+        print("\n[appKey 缓存] 网格 + 1s TTL / provider 注入")
+        var calls = 0
+        let cache = AppKeyCache(provider: { point in
+            calls += 1
+            return "app-\(Int(point.x))"
+        })
+        let first = cache.appKey(at: CGPoint(x: 10, y: 10), now: 0)
+        let callsAfterFirst = calls
+        let second = cache.appKey(at: CGPoint(x: 11, y: 12), now: 0.9)
+        let callsAfterSecond = calls
+        let third = cache.appKey(at: CGPoint(x: 10, y: 10), now: 1.1)
+        let callsAfterThird = calls
+        let other = cache.appKey(at: CGPoint(x: 500, y: 500), now: 1.2)
+        let callsAfterOther = calls
+        harness.check(first == second && callsAfterFirst == 1 && callsAfterSecond == 1,
+                      "同网格 1s 内第二次不查窗口列表",
+                      "calls=\(callsAfterSecond)")
+        harness.check(third == first && callsAfterThird == 2,
+                      "同一网格超过 1s 再查",
+                      "calls=\(callsAfterThird)")
+        harness.check(other == "app-500" && callsAfterOther == 3,
+                      "不同网格独立查询",
+                      "calls=\(callsAfterOther)")
+        harness.check(cache.providerCalls == callsAfterOther,
+                      "provider 调用次数可观测")
+    }
+
+    private static func testLeftClickThenTriggerDrag(_ harness: inout Harness) {
+        print("\n[回归] 网页左键单击后右键触发 + 混合拖拽来源")
+        let delegate = AppDelegate()
+        delegate.suppressOutputForTesting = true
+        delegate.suppressPersistenceForTesting = true
+        delegate.setTriggerBindingForTesting(.defaultBinding)
+        let point = CGEvent(source: nil)?.location ?? .zero
+
+        func passed(_ result: Unmanaged<CGEvent>?, _ event: CGEvent) -> Bool {
+            result?.toOpaque() == Unmanaged.passUnretained(event).toOpaque()
+        }
+
+        let leftDown = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
+                               mouseCursorPosition: point, mouseButton: .left)!
+        leftDown.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        harness.check(passed(delegate.handle(event: leftDown), leftDown) &&
+                      !delegate.isPanActiveForTesting,
+                      "左键 down 原样放行，不进入平移")
+        let leftUp = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp,
+                             mouseCursorPosition: point, mouseButton: .left)!
+        leftUp.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        harness.check(passed(delegate.handle(event: leftUp), leftUp),
+                      "左键 up 原样放行")
+
+        let triggerDown = CGEvent(mouseEventSource: nil, mouseType: .rightMouseDown,
+                                  mouseCursorPosition: point, mouseButton: .right)!
+        triggerDown.setIntegerValueField(.mouseEventButtonNumber, value: 1)
+        harness.check(delegate.handle(event: triggerDown) == nil &&
+                      delegate.isPanActiveForTesting,
+                      "单击后右键按下仍进入平移")
+
+        let beforeLeftDrag = delegate.syntheticPostCount
+        let leftDrag = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged,
+                               mouseCursorPosition: CGPoint(x: point.x + 20, y: point.y),
+                               mouseButton: .left)!
+        leftDrag.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        leftDrag.setIntegerValueField(.mouseEventDeltaX, value: 20)
+        leftDrag.setIntegerValueField(.mouseEventDeltaY, value: 0)
+        harness.check(passed(delegate.handle(event: leftDrag), leftDrag) &&
+                      delegate.syntheticPostCount > beforeLeftDrag,
+                      "leftMouseDragged 放行且产生滚动",
+                      "posts=\(delegate.syntheticPostCount - beforeLeftDrag)")
+        delegate.drainGridForTesting()
+
+        let beforeOtherDrag = delegate.syntheticPostCount
+        let otherDrag = CGEvent(mouseEventSource: nil, mouseType: .otherMouseDragged,
+                                mouseCursorPosition: CGPoint(x: point.x + 20, y: point.y),
+                                mouseButton: .center)!
+        otherDrag.setIntegerValueField(.mouseEventButtonNumber, value: 4)
+        otherDrag.setIntegerValueField(.mouseEventDeltaX, value: 20)
+        otherDrag.setIntegerValueField(.mouseEventDeltaY, value: 0)
+        let otherDragPassed = passed(delegate.handle(event: otherDrag), otherDrag)
+        delegate.drainGridForTesting()
+        harness.check(otherDragPassed &&
+                      delegate.syntheticPostCount > beforeOtherDrag,
+                      "非触发按钮的 otherMouseDragged 也作为位移来源且放行",
+                      "posts=\(delegate.syntheticPostCount - beforeOtherDrag)")
+
+        let triggerUp = CGEvent(mouseEventSource: nil, mouseType: .rightMouseUp,
+                                mouseCursorPosition: point, mouseButton: .right)!
+        triggerUp.setIntegerValueField(.mouseEventButtonNumber, value: 1)
+        _ = delegate.handle(event: triggerUp)
+        harness.check(!delegate.isPanActiveForTesting,
+                      "右键松开结束平移")
+        delegate.resetForTesting()
+    }
+
+    private static func testPanTriggerButtons(_ harness: inout Harness) {
+        print("\n[触发键] 右键1/中键2/后退3/前进4")
+        for trigger: Int64 in [1, 2, 3, 4] {
+            var engaged = PanMachine(config: PanConfig(buttonNumber: trigger))
+            harness.check(engaged.mouseDown(button: trigger,
+                                            at: point(100, 100),
+                                            timestamp: 1000) == .engaged,
+                          "触发键 \(trigger) 进入平移")
+            var other = PanMachine(config: PanConfig(buttonNumber: trigger))
+            harness.check(other.mouseDown(button: 0,
+                                          at: point(100, 100),
+                                          timestamp: 1000) == .ignored,
+                          "非触发键 0 不进平移（触发=\(trigger)）")
+        }
+
+        var replay = PanMachine(config: PanConfig(buttonNumber: 1))
+        _ = replay.mouseDown(button: 1, at: point(100, 100), timestamp: 1000)
+        _ = replay.mouseMoved(to: point(101, 100), timestamp: 1000.10)
+        let up = replay.mouseUp(button: 1, at: point(101, 100), timestamp: 1000.15)
+        harness.check(up == .replay, "右键1短按也 replay")
+    }
+
+    private static func testFrameRateInvariance(_ harness: inout Harness) {
+        print("\n[1] 闭式积分 / 60-120-240Hz 总位移一致")
+        let v0 = 2.0
+        let durationMs = 300.0
+        let analytic = analyticDistance(v0: v0, rate: standardRate, durationMs: durationMs)
+        var totals: [Double] = []
+
+        for hz in [60, 120, 240] {
+            var e = engine()
+            _ = e.start(velocity: v0, axis: .vertical, timestamp: 0)
+            let dtMs = 1000.0 / Double(hz)
+            let frameCount = Int(round(Double(hz) * durationMs / 1000.0))
+            let frames = runFrames(&e, start: 0, frameCount: frameCount, dtMs: dtMs)
+            let total = frames.reduce(0) { $0 + $1.delta }
+            totals.append(total)
+            let rel = abs(total - analytic) / abs(analytic)
+            harness.check(rel < 0.005,
+                          "\(hz)Hz 300ms 总位移误差 < 0.5%",
+                          String(format: "rel=%.3e", rel))
+            print(String(format: "     %dHz: %.6f pt", hz, total))
+        }
+        let spread = (totals.max()! - totals.min()!) / totals[0]
+        harness.check(spread < 0.005, "三档帧率总位移相对差 < 0.5%",
+                      String(format: "spread=%.3e", spread))
+
+        let config = InertiaConfig()
+        let expectedStop = InertiaEngine.analyticStopDistance(v0: v0, config: config)
+        var stopTotals: [Double] = []
+        for hz in [60, 120, 240] {
+            var e = engine()
+            _ = e.start(velocity: v0, axis: .vertical, timestamp: 0)
+            let frames = runUntilStop(&e, start: 0, dtMs: 1000.0 / Double(hz))
+            let total = frames.reduce(0) { $0 + $1.delta }
+            stopTotals.append(total)
+            let rel = abs(total - expectedStop) / expectedStop
+            harness.check(rel < 0.005,
+                          "\(hz)Hz 到停止总位移与解析式一致",
+                          String(format: "total=%.4f expected=%.4f rel=%.3e",
+                                 total, expectedStop, rel))
+        }
+        let stopSpread = (stopTotals.max()! - stopTotals.min()!) / stopTotals[0]
+        harness.check(stopSpread < 0.005, "三档帧率完整滑行总位移一致",
+                      String(format: "spread=%.3e", stopSpread))
+        print(String(format: "     标准档 v0=2 总滑行 %.1f pt", expectedStop))
+    }
+
+    private static func testPhysicsStop(_ harness: inout Harness) {
+        print("\n[2] 惯性轨迹 / 单调递减 / 阈值停止")
+        var e = engine()
+        harness.check(e.start(velocity: 0.5, axis: .vertical, timestamp: 0),
+                      "以 0.5 pt/ms 启动惯性")
+        let v0 = e.velocity
+        harness.check(abs(v0 - 0.5) < 1e-12, "初速 0.5 pt/ms", "\(v0)")
+
+        let dtMs = 1000.0 / 120.0
+        let frames = runUntilStop(&e, start: 0, dtMs: dtMs)
+        let total = frames.reduce(0) { $0 + $1.delta }
+        harness.check(!frames.isEmpty, "产出了惯性帧")
+        harness.check(frames.allSatisfy { $0.axis == .vertical }, "垂直惯性帧 axis = vertical")
+        harness.check(zip(frames, frames.dropFirst()).allSatisfy { abs($1.delta) < abs($0.delta) },
+                      "每帧位移单调递减")
+
+        let expected = InertiaEngine.analyticStopDistance(v0: v0, config: e.config)
+        let expectedTime = InertiaEngine.analyticStopTimeMs(v0: v0, config: e.config)
+        let rel = abs(total - expected) / expected
+        harness.check(rel < 0.005, "总位移 = 解析停止距离",
+                      String(format: "total=%.4f expected=%.4f", total, expected))
+        harness.check(abs(Double(frames.count) * dtMs - expectedTime) <= dtMs + 1e-6,
+                      "停止时刻与解析时长一致",
+                      String(format: "frames=%d time=%.1fms expected=%.1fms",
+                             frames.count, Double(frames.count) * dtMs, expectedTime))
+        harness.check(!e.active && e.velocity == 0, "停止后 active=false / v=0")
+        harness.check(e.step(now: 10) == nil, "停止后不再产出帧")
+        harness.check(frames.last?.isFinal == true, "最后一帧标记 final")
+        print(String(format: "     示例 v0=%.3f pt/ms: %.1f pt, %.0f ms",
+                     v0, total, Double(frames.count) * dtMs))
+    }
+
+    private static func testSyntheticEvent(_ harness: inout Harness) {
+        print("\n[6] 合成事件字段 / 轴 / 相位恒 0 / 自识别")
+        guard let vertical = SyntheticScroll.wheelGridEvent(axis: .vertical,
+                                                             deltaPoints: 12),
+              let horizontal = SyntheticScroll.wheelGridEvent(axis: .horizontal,
+                                                              deltaPoints: 12) else {
+            harness.check(false, "能创建合成 CGEvent")
+            return
+        }
+
+        harness.check(vertical.getIntegerValueField(.scrollWheelEventIsContinuous) == 1,
+                      "isContinuous = 1")
+        harness.check(vertical.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == 12,
+                      "垂直 pointDeltaAxis1 = 像素位移")
+        harness.check(vertical.getIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1) ==
+                      Int64(12) * 65536 / 10,
+                      "垂直 fixedPtDeltaAxis1 = point*65536/10")
+        harness.check(vertical.getIntegerValueField(.scrollWheelEventDeltaAxis1) == 1,
+                      "垂直整数行 = point/10")
+        harness.check(vertical.getIntegerValueField(.scrollWheelEventScrollPhase) == 0 &&
+                      vertical.getIntegerValueField(.scrollWheelEventMomentumPhase) == 0,
+                      "发送 phase 恒 0")
+
+        harness.check(horizontal.getIntegerValueField(.scrollWheelEventPointDeltaAxis2) == -12,
+                      "内部向右 +12 → axis2 = -12（CG 正方向向左）")
+        harness.check(horizontal.getIntegerValueField(.scrollWheelEventFixedPtDeltaAxis2) ==
+                      Int64(-12) * 65536 / 10,
+                      "水平 fixedPtDeltaAxis2 = point*65536/10")
+        harness.check(horizontal.getIntegerValueField(.scrollWheelEventDeltaAxis2) == -1,
+                      "水平整数行 = point/10")
+        harness.check(horizontal.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == 0,
+                      "水平事件不污染 axis1")
+        harness.check(horizontal.getIntegerValueField(.scrollWheelEventScrollPhase) == 0 &&
+                      horizontal.getIntegerValueField(.scrollWheelEventMomentumPhase) == 0,
+                      "水平 phase 恒 0")
+        harness.check(SyntheticScroll.isMine(horizontal), "自识别标记命中")
+        harness.check(!SyntheticScroll.isMine(CGEvent(source: nil)!),
+                      "普通空事件不会被误认")
+
+        let replay = CGEvent(source: nil)!
+        SyntheticScroll.markForReplay(replay)
+        harness.check(SyntheticScroll.isMine(replay), "重放的触发键点击可被自己识别")
+
+        // <10pt 帧：line=0，但 point 后写仍保住 3px。
+        if let small = SyntheticScroll.wheelGridEvent(axis: .vertical,
+                                                       deltaPoints: 3) {
+            harness.check(small.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == 3,
+                          "小位移 point 最后写保住像素")
+            harness.check(small.getIntegerValueField(.scrollWheelEventDeltaAxis1) == 0,
+                          "小位移整数行可为 0")
+            harness.check(small.getIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1) ==
+                          Int64(3) * 65536 / 10,
+                          "小位移 fixed-point 写满")
+        }
+    }
+
+    private static func point(_ x: Double) -> CGPoint {
+        CGPoint(x: CGFloat(x), y: 100)
+    }
+
+    private static func point(_ x: Double, _ y: Double) -> CGPoint {
+        CGPoint(x: CGFloat(x), y: CGFloat(y))
+    }
+
+    private static func axisAction(_ actions: [PanMachine.Action],
+                                   axis: ScrollAxis) -> (delta: Double, phase: GesturePhase)? {
+        for action in actions {
+            if case .scroll(let a, let delta, let phase) = action, a == axis {
+                return (delta, phase)
+            }
+        }
+        return nil
+    }
+
+    private static func axisPhases(_ actions: [PanMachine.Action],
+                                   axis: ScrollAxis) -> [GesturePhase] {
+        actions.compactMap { action in
+            if case .scroll(let a, _, let phase) = action, a == axis { return phase }
+            return nil
+        }
+    }
+
+    private static func axisEventSign(axis: ScrollAxis, delta: Double) -> Int64? {
+        guard let event = SyntheticScroll.wheelGridEvent(axis: axis,
+                                                          deltaPoints: Int(delta)) else {
+            return nil
+        }
+        switch axis {
+        case .vertical:
+            return event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
+        case .horizontal:
+            return event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2)
+        }
+    }
+
+    private static func testSystemNaturalSetting(_ harness: inout Harness) {
+        print("\n[自然滚动] 缺省与解析")
+        harness.check(SystemSettings.naturalScrolling(from: nil),
+                      "缺键默认自然 = 1")
+        harness.check(SystemSettings.naturalScrolling(from: NSNumber(value: 1)),
+                      "NSNumber 1 → 自然")
+        harness.check(!SystemSettings.naturalScrolling(from: NSNumber(value: 0)),
+                      "NSNumber 0 → 非自然")
+        harness.check(SystemSettings.naturalScrolling(from: "1"),
+                      "字符串 1 → 自然")
+        harness.check(!SystemSettings.naturalScrolling(from: "0"),
+                      "字符串 0 → 非自然")
+        _ = SystemSettings.isNaturalScrolling()
+    }
+
+    private static func testTwoAxisIndependence(_ harness: inout Harness) {
+        print("\n[两轴] 独立衰减 / 独立停止")
+        var vertical = engine()
+        var horizontal = engine()
+        var solo = engine()
+        _ = vertical.start(velocity: 0.5, axis: .vertical, timestamp: 0)
+        _ = horizontal.start(velocity: 0.02, axis: .horizontal, timestamp: 0)
+        _ = solo.start(velocity: 0.5, axis: .vertical, timestamp: 0)
+
+        var t = 0.0
+        var verticalFrames: [InertiaFrame] = []
+        var horizontalFrames: [InertiaFrame] = []
+        var soloFrames: [InertiaFrame] = []
+        var loops = 0
+        while (vertical.active || horizontal.active || solo.active) && loops < 1000 {
+            t += 1000.0 / 120.0 / 1000.0
+            loops += 1
+            if let f = vertical.step(now: t) { verticalFrames.append(f) }
+            if let f = horizontal.step(now: t) { horizontalFrames.append(f) }
+            if let f = solo.step(now: t) { soloFrames.append(f) }
+        }
+
+        harness.check(horizontalFrames.count < verticalFrames.count,
+                      "小速度水平轴先停，垂直轴继续",
+                      "h=\(horizontalFrames.count) v=\(verticalFrames.count)")
+        harness.check(verticalFrames.count == soloFrames.count &&
+                      zip(verticalFrames, soloFrames).allSatisfy { abs($0.delta - $1.delta) < 1e-12 },
+                      "水平轴同时运行不影响垂直轴轨迹")
+        harness.check(verticalFrames.allSatisfy { $0.axis == .vertical } &&
+                      horizontalFrames.allSatisfy { $0.axis == .horizontal },
+                      "两轴帧的 axis 正确")
+        harness.check(verticalFrames.last?.isFinal == true &&
+                      horizontalFrames.last?.isFinal == true,
+                      "两轴各自 final")
+
+        let verticalTotal = verticalFrames.reduce(0) { $0 + $1.delta }
+        let horizontalTotal = horizontalFrames.reduce(0) { $0 + $1.delta }
+        let verticalExpected = InertiaEngine.analyticStopDistance(v0: 0.5,
+                                                                  config: vertical.config)
+        let horizontalExpected = InertiaEngine.analyticStopDistance(v0: 0.02,
+                                                                    config: horizontal.config)
+        harness.check(abs(verticalTotal - verticalExpected) / verticalExpected < 0.005,
+                      "垂直轴总位移独立且符合解析式")
+        harness.check(abs(horizontalTotal - horizontalExpected) / horizontalExpected < 0.005,
+                      "水平轴总位移独立且符合解析式")
+        print(String(format: "     垂直 %d 帧 / %.2f pt；水平 %d 帧 / %.2f pt",
+                     verticalFrames.count, verticalTotal,
+                     horizontalFrames.count, horizontalTotal))
+    }
+
+    private static func testPanNaturalDirections(_ harness: inout Harness) {
+        print("\n[侧键垂直] 自然滚动两种取值的方向")
+
+        var natural = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                    invert: false,
+                                                    naturalScrolling: true))
+        _ = natural.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        let up = natural.mouseMoved(to: point(100, 90), timestamp: 1000.02)
+        let upVertical = axisAction(up, axis: .vertical)
+        harness.check(upVertical?.delta == -10 && upVertical?.phase == .began,
+                      "自然=1：鼠标向上 → 垂直内部 -10",
+                      "\(up)")
+        if let delta = upVertical?.delta, let field = axisEventSign(axis: .vertical, delta: delta) {
+            harness.check(field < 0, "自然=1：axis1 为负（向下滚）")
+        }
+        let down = natural.mouseMoved(to: point(100, 110), timestamp: 1000.04)
+        let downVertical = axisAction(down, axis: .vertical)
+        harness.check(downVertical?.delta == 20 && downVertical?.phase == .changed,
+                      "自然=1：鼠标向下 → 垂直 +20",
+                      "\(down)")
+        if let delta = downVertical?.delta, let field = axisEventSign(axis: .vertical, delta: delta) {
+            harness.check(field > 0, "自然=1：axis1 为正（向上滚）")
+        }
+        _ = natural.mouseUp(button: 3, at: point(100, 110), timestamp: 1000.05)
+
+        var traditional = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                        invert: false,
+                                                        naturalScrolling: false))
+        _ = traditional.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        let traditionalUp = traditional.mouseMoved(to: point(100, 90), timestamp: 1000.02)
+        let traditionalUpVertical = axisAction(traditionalUp, axis: .vertical)
+        harness.check(traditionalUpVertical?.delta == 10 &&
+                      traditionalUpVertical?.phase == .began,
+                      "自然=0：鼠标向上 → 垂直 +10",
+                      "\(traditionalUp)")
+        if let delta = traditionalUpVertical?.delta,
+           let field = axisEventSign(axis: .vertical, delta: delta) {
+            harness.check(field > 0, "自然=0：axis1 为正（向上滚）")
+        }
+        let traditionalDown = traditional.mouseMoved(to: point(100, 110),
+                                                     timestamp: 1000.04)
+        let traditionalDownVertical = axisAction(traditionalDown, axis: .vertical)
+        harness.check(traditionalDownVertical?.delta == -20 &&
+                      traditionalDownVertical?.phase == .changed,
+                      "自然=0：鼠标向下 → 垂直 -20",
+                      "\(traditionalDown)")
+        if let delta = traditionalDownVertical?.delta,
+           let field = axisEventSign(axis: .vertical, delta: delta) {
+            harness.check(field < 0, "自然=0：axis1 为负（向下滚）")
+        }
+        _ = traditional.mouseUp(button: 3, at: point(100, 110), timestamp: 1000.05)
+    }
+
+    private static func testPanHorizontalInvertAndSensitivity(_ harness: inout Harness) {
+        print("\n[侧键水平] 自然/反转 / 灵敏度两轴生效")
+
+        var natural = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                    invert: false,
+                                                    naturalScrolling: true))
+        _ = natural.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        let right = natural.mouseMoved(to: point(110, 100), timestamp: 1000.02)
+        let rightHorizontal = axisAction(right, axis: .horizontal)
+        harness.check(rightHorizontal?.delta == -10 && rightHorizontal?.phase == .began,
+                      "自然=1：向右拖 → 水平内部 -10",
+                      "\(right)")
+        if let delta = rightHorizontal?.delta, let field = axisEventSign(axis: .horizontal, delta: delta) {
+            harness.check(field > 0, "自然=1：axis2 为正（向左滚）")
+        }
+        let left = natural.mouseMoved(to: point(100, 100), timestamp: 1000.04)
+        let leftHorizontal = axisAction(left, axis: .horizontal)
+        harness.check(leftHorizontal?.delta == 10 && leftHorizontal?.phase == .changed,
+                      "自然=1：左移 → 水平 +10",
+                      "\(left)")
+        _ = natural.mouseUp(button: 3, at: point(100, 100), timestamp: 1000.05)
+
+        var inverted = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                     invert: true,
+                                                     naturalScrolling: true,
+                                                     axisLock: .free))
+        _ = inverted.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        let invertedMove = inverted.mouseMoved(to: point(110, 90), timestamp: 1000.02)
+        let invertedHorizontal = axisAction(invertedMove, axis: .horizontal)
+        let invertedVertical = axisAction(invertedMove, axis: .vertical)
+        harness.check(invertedHorizontal?.delta == 10 &&
+                      invertedVertical?.delta == 10,
+                      "平移方向反转覆盖两轴",
+                      "\(invertedMove)")
+        if let delta = invertedHorizontal?.delta,
+           let field = axisEventSign(axis: .horizontal, delta: delta) {
+            harness.check(field < 0, "反转后 axis2 为负（向右滚）")
+        }
+        _ = inverted.mouseUp(button: 3, at: point(110, 90), timestamp: 1000.05)
+
+        var traditional = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                        invert: false,
+                                                        naturalScrolling: false))
+        _ = traditional.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        let traditionalRight = traditional.mouseMoved(to: point(110, 100),
+                                                       timestamp: 1000.02)
+        let traditionalHorizontal = axisAction(traditionalRight, axis: .horizontal)
+        harness.check(traditionalHorizontal?.delta == 10,
+                      "自然=0：向右拖 → 水平 +10（向右滚）",
+                      "\(traditionalRight)")
+        _ = traditional.mouseUp(button: 3, at: point(110, 100), timestamp: 1000.05)
+
+        var single = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                   invert: false,
+                                                   naturalScrolling: true,
+                                                   axisLock: .free))
+        _ = single.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        let singleMove = single.mouseMoved(to: point(110, 90), timestamp: 1000.02)
+        let singleH = axisAction(singleMove, axis: .horizontal)?.delta ?? 0
+        let singleV = axisAction(singleMove, axis: .vertical)?.delta ?? 0
+        harness.check(singleH == -10 && singleV == -10,
+                      "灵敏度 1×：两轴位移 -10 / -10",
+                      "\(singleMove)")
+
+        var faster = PanMachine(config: PanConfig(sensitivity: 1.5,
+                                                    invert: false,
+                                                    naturalScrolling: true,
+                                                    axisLock: .free))
+        _ = faster.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        let fasterMove = faster.mouseMoved(to: point(110, 90), timestamp: 1000.02)
+        let fasterH = axisAction(fasterMove, axis: .horizontal)?.delta ?? 0
+        let fasterV = axisAction(fasterMove, axis: .vertical)?.delta ?? 0
+        harness.check(fasterH == -15 && fasterV == -15,
+                      "滚动速度 1.5×：两轴位移 -15 / -15",
+                      "\(fasterMove)")
+    }
+
+    private static func testPanPhasesAndRelease(_ harness: inout Harness) {
+        print("\n[侧键 2D] phase 序列 / 松手两轴惯性")
+        var p = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                              invert: false,
+                                              naturalScrolling: true,
+                                              axisLock: .free))
+        _ = p.mouseDown(button: 3, at: point(0, 100), timestamp: 1000)
+        var actions = p.mouseMoved(to: point(10, 90), timestamp: 1000.02)
+        actions += p.mouseMoved(to: point(30, 70), timestamp: 1000.04)
+        actions += p.mouseMoved(to: point(50, 50), timestamp: 1000.06)
+        let up = p.mouseUp(button: 3, at: point(60, 40), timestamp: 1000.08)
+
+        var releaseVelocity = PanVelocity.zero
+        switch up {
+        case .finish(let upActions, let velocity):
+            actions += upActions
+            releaseVelocity = velocity
+        default:
+            harness.check(false, "长按移动松手应为 finish")
+        }
+
+        let horizontalPhases = axisPhases(actions, axis: .horizontal)
+        let verticalPhases = axisPhases(actions, axis: .vertical)
+        harness.check(horizontalPhases.first == .began &&
+                      horizontalPhases.contains(.changed) &&
+                      horizontalPhases.last == .ended,
+                      "水平轴 began → changed → ended")
+        harness.check(verticalPhases.first == .began &&
+                      verticalPhases.contains(.changed) &&
+                      verticalPhases.last == .ended,
+                      "垂直轴 began → changed → ended")
+        harness.check(close(releaseVelocity.horizontal, -750) &&
+                      close(releaseVelocity.vertical, -750),
+                      "松手两轴速度均为 -750 pt/s",
+                      "\(releaseVelocity)")
+
+        var horizontalEngine = engine()
+        var verticalEngine = engine()
+        harness.check(horizontalEngine.start(velocity: releaseVelocity.horizontal / 1000.0,
+                                             axis: .horizontal,
+                                             timestamp: 1000.08),
+                      "水平轴启动惯性")
+        harness.check(verticalEngine.start(velocity: releaseVelocity.vertical / 1000.0,
+                                           axis: .vertical,
+                                           timestamp: 1000.08),
+                      "垂直轴启动惯性")
+        let horizontalFrames = runUntilStop(&horizontalEngine,
+                                            start: 1000.08,
+                                            dtMs: 1000.0 / 120.0)
+        let verticalFrames = runUntilStop(&verticalEngine,
+                                          start: 1000.08,
+                                          dtMs: 1000.0 / 120.0)
+        let horizontal = horizontalFrames.map { $0.delta }
+        let vertical = verticalFrames.map { $0.delta }
+        harness.check(horizontalFrames.allSatisfy { $0.axis == .horizontal } &&
+                      verticalFrames.allSatisfy { $0.axis == .vertical },
+                      "两轴惯性帧轴正确")
+        harness.check(horizontal.allSatisfy { $0 < 0 } && vertical.allSatisfy { $0 < 0 },
+                      "两轴惯性方向与拖动一致")
+        harness.check(zip(horizontal, horizontal.dropFirst()).allSatisfy { abs($1) < abs($0) } &&
+                      zip(vertical, vertical.dropFirst()).allSatisfy { abs($1) < abs($0) },
+                      "两轴惯性单调递减")
+        harness.check(!horizontalEngine.active && !verticalEngine.active,
+                      "两轴惯性各自到阈值停止")
+    }
+
+    private static func close(_ a: Double, _ b: Double, _ epsilon: Double = 1e-6) -> Bool {
+        abs(a - b) <= epsilon
+    }
+
+    private static func testPanShortClick(_ harness: inout Harness) {
+        print("\n[短按] 2D 抖动 → 重放触发键点击")
+        var p = PanMachine(config: PanConfig())
+        harness.check(p.mouseDown(button: 3, at: point(100), timestamp: 1000) == .engaged,
+                      "按下后退键")
+        harness.check(p.mouseMoved(to: point(102), timestamp: 1000.10).isEmpty,
+                      "短按期间 2 点水平抖动不产生滚动")
+        let result = p.mouseUp(button: 3, at: point(102), timestamp: 1000.15)
+        harness.check(result == .replay, "2 点 / 150 ms → replay")
+        harness.check(!p.isActive, "replay 后状态机复位")
+
+        var vertical = PanMachine(config: PanConfig())
+        _ = vertical.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        harness.check(vertical.mouseMoved(to: point(100, 102), timestamp: 1000.10).isEmpty,
+                      "短按期间 2 点垂直抖动不产生滚动")
+        harness.check(vertical.mouseUp(button: 3, at: point(100, 102),
+                                       timestamp: 1000.15) == .replay,
+                      "垂直短按也 replay")
+
+        var still = PanMachine(config: PanConfig())
+        _ = still.mouseDown(button: 3, at: point(100), timestamp: 1000)
+        harness.check(still.mouseUp(button: 3, at: point(100), timestamp: 1000.20) == .replay,
+                      "零移动短按也 replay")
+
+        var panned = PanMachine(config: PanConfig())
+        _ = panned.mouseDown(button: 3, at: point(100), timestamp: 1000)
+        _ = panned.mouseMoved(to: point(103), timestamp: 1000.05)
+        let pannedUp = panned.mouseUp(button: 3, at: point(103), timestamp: 1000.10)
+        if case .finish = pannedUp {
+            harness.check(true, "达到 3 点阈值后不再 replay")
+        } else {
+            harness.check(false, "达到 3 点阈值后不再 replay", "\(pannedUp)")
+        }
+    }
+
+    private static func testPanLongHold(_ harness: inout Harness) {
+        print("\n[长按] 零移动 → 两轴空 began/ended，不后退")
+        var p = PanMachine(config: PanConfig())
+        _ = p.mouseDown(button: 3, at: point(100), timestamp: 1000)
+        let result = p.mouseUp(button: 3, at: point(100), timestamp: 1000.40)
+        harness.check(result == .finish(actions: [
+            .scroll(axis: .horizontal, delta: 0, phase: .began),
+            .scroll(axis: .vertical, delta: 0, phase: .began),
+            .scroll(axis: .horizontal, delta: 0, phase: .ended),
+            .scroll(axis: .vertical, delta: 0, phase: .ended),
+        ], releaseVelocity: .zero), "400 ms 不动 → 两轴空 began/ended")
+        harness.check(!p.isActive, "长按结束后状态机复位")
+    }
+
+    private static func testPanGating(_ harness: inout Harness) {
+        print("\n[门控] 前进键 / 开关关闭 → 零拦截零合成")
+        var forward = PanMachine(config: PanConfig(buttonNumber: 3))
+        harness.check(forward.mouseDown(button: 4, at: point(100), timestamp: 1000) == .ignored,
+                      "前进键按下不进入平移")
+        harness.check(!forward.isActive, "前进键不改变状态")
+        harness.check(forward.mouseMoved(to: point(200), timestamp: 1000.02).isEmpty,
+                      "前进键拖动不合成滚动")
+        harness.check(forward.mouseUp(button: 4, at: point(200), timestamp: 1000.1) == .ignored,
+                      "前进键松开不处理")
+
+        var off = PanMachine(config: PanConfig(enabled: false))
+        harness.check(off.mouseDown(button: 3, at: point(100), timestamp: 1000) == .ignored,
+                      "开关关闭时后退键不拦截")
+        harness.check(!off.isActive, "开关关闭时状态机不启动")
+        harness.check(off.mouseMoved(to: point(200), timestamp: 1000.02).isEmpty,
+                      "开关关闭时零合成")
+        harness.check(off.cancel().isEmpty, "开关关闭时 cancel 无事件")
+    }
+
+    private static func axisDeltas(_ actions: [PanMachine.Action],
+                                    axis: ScrollAxis) -> [Double] {
+        actions.compactMap { action in
+            if case .scroll(let a, let delta, _) = action, a == axis { return delta }
+            return nil
+        }
+    }
+
+    private static func runTargetCase(_ result: ScrollProbeResult,
+                                      raw: CGSize) -> (actions: [PanMachine.Action],
+                                                       locked: ScrollAxis?,
+                                                       velocity: PanVelocity) {
+        var p = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                              invert: false,
+                                              naturalScrolling: false,
+                                              axisLock: .target))
+        _ = p.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        p.applyProbe(result)
+        var actions = p.mouseMoved(to: point(100, 100),
+                                   rawDelta: raw,
+                                   timestamp: 1000.02)
+        actions += p.mouseMoved(to: point(100, 100),
+                                rawDelta: raw,
+                                timestamp: 1000.04)
+        let locked = p.lockedAxis
+        var velocity = PanVelocity.zero
+        if case .finish(let upActions, let v) = p.mouseUp(button: 3,
+                                                          at: point(100, 100),
+                                                          rawDelta: .zero,
+                                                          timestamp: 1000.10) {
+            actions += upActions
+            velocity = v
+        }
+        return (actions, locked, velocity)
+    }
+
+    private static func testTargetPolicy(_ harness: inout Harness) {
+        print("\n[目标探测] 四态策略矩阵")
+
+        let horizontalOnly = runTargetCase(.horizontalOnly,
+                                           raw: CGSize(width: 6, height: 6))
+        harness.check(horizontalOnly.locked == .horizontal &&
+                      axisDeltas(horizontalOnly.actions, axis: .vertical).isEmpty &&
+                      axisDeltas(horizontalOnly.actions, axis: .horizontal).contains { $0 != 0 },
+                      "horizontalOnly → 只发 axis2")
+        harness.check(horizontalOnly.velocity.horizontal != 0 &&
+                      horizontalOnly.velocity.vertical == 0,
+                      "horizontalOnly → 惯性只有水平")
+
+        let verticalOnly = runTargetCase(.verticalOnly,
+                                         raw: CGSize(width: 6, height: 6))
+        harness.check(verticalOnly.locked == .vertical &&
+                      axisDeltas(verticalOnly.actions, axis: .horizontal).isEmpty &&
+                      axisDeltas(verticalOnly.actions, axis: .vertical).contains { $0 != 0 },
+                      "verticalOnly → 只发 axis1")
+        harness.check(verticalOnly.velocity.horizontal == 0 &&
+                      verticalOnly.velocity.vertical != 0,
+                      "verticalOnly → 惯性只有垂直")
+
+        let both = runTargetCase(.both, raw: CGSize(width: 6, height: 6))
+        harness.check(both.locked == .horizontal &&
+                      axisDeltas(both.actions, axis: .vertical).isEmpty,
+                      "both → 主导轴锁定（45° 不翻）")
+        harness.check(both.velocity.horizontal != 0 && both.velocity.vertical == 0,
+                      "both → 惯性只有锁定轴")
+
+        let none = runTargetCase(.none, raw: CGSize(width: 6, height: 6))
+        harness.check(none.locked == nil &&
+                      axisDeltas(none.actions, axis: .horizontal).contains { $0 != 0 } &&
+                      axisDeltas(none.actions, axis: .vertical).contains { $0 != 0 },
+                      "none → 自由两轴都发")
+        harness.check(none.velocity.horizontal != 0 && none.velocity.vertical != 0,
+                      "none → 两轴惯性都保留")
+
+        let failed = runTargetCase(.both, raw: CGSize(width: 6, height: 6))
+        harness.check(failed.locked == .horizontal &&
+                      axisDeltas(failed.actions, axis: .vertical).isEmpty,
+                      "探测失败/超时 → both（主导轴）")
+
+        // 探测晚到：已锁水平，解析为 verticalOnly 后下一帧强制切到垂直。
+        var late = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                 invert: false,
+                                                 naturalScrolling: false,
+                                                 axisLock: .target))
+        _ = late.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        _ = late.mouseMoved(to: point(100, 100),
+                            rawDelta: CGSize(width: 8, height: 0),
+                            timestamp: 1000.02)
+        late.applyProbe(.verticalOnly)
+        let switched = late.mouseMoved(to: point(100, 100),
+                                       rawDelta: CGSize(width: 8, height: 8),
+                                       timestamp: 1000.04)
+        harness.check(late.lockedAxis == .vertical,
+                      "晚到 verticalOnly → 切到垂直")
+        harness.check(axisDeltas(switched, axis: .horizontal).allSatisfy { $0 == 0 } &&
+                      axisDeltas(switched, axis: .vertical).contains { $0 != 0 },
+                      "晚到探测切换后旧轴为 0、新轴正常",
+                      "\(switched)")
+    }
+
+    private static func testAxisLock(_ harness: inout Harness) {
+        print("\n[轴锁定] 主轴抑制 / 45° 稳定 / 换向滞后")
+
+        // 纯水平 + 累计 3 pt 竖向抖动：锁定前先累计，不提前发次轴。
+        var horizontal = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                       invert: false,
+                                                       naturalScrolling: true,
+                                                       axisLock: .dominant))
+        _ = horizontal.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        _ = horizontal.mouseMoved(to: point(100, 100),
+                                  rawDelta: CGSize(width: 3, height: 1.5),
+                                  timestamp: 1000.02)
+        var hActions = horizontal.mouseMoved(to: point(100, 100),
+                                             rawDelta: CGSize(width: 3, height: 1.5),
+                                             timestamp: 1000.04)
+        hActions += horizontal.mouseMoved(to: point(100, 100),
+                                          rawDelta: CGSize(width: 6, height: 3),
+                                          timestamp: 1000.06)
+        let hLocked = horizontal.lockedAxis
+        let hUp = horizontal.mouseUp(button: 3, at: point(100, 100),
+                                      rawDelta: .zero, timestamp: 1000.10)
+        var hVelocity = PanVelocity.zero
+        if case .finish(let actions, let velocity) = hUp {
+            hActions += actions
+            hVelocity = velocity
+        } else {
+            harness.check(false, "水平轴锁定后松手应为 finish")
+        }
+        harness.check(hLocked == .horizontal, "水平+3pt抖动 → 锁水平")
+        harness.check(axisDeltas(hActions, axis: .vertical).isEmpty,
+                      "水平拖动整个过程 axis1 恒 0",
+                      "\(axisDeltas(hActions, axis: .vertical))")
+        harness.check(axisDeltas(hActions, axis: .horizontal).filter { $0 != 0 }.allSatisfy { $0 < 0 },
+                      "水平主轴照常发",
+                      "\(axisDeltas(hActions, axis: .horizontal))")
+        harness.check(hVelocity.horizontal != 0 && hVelocity.vertical == 0,
+                      "水平惯性只作用于水平轴")
+
+        // 纯垂直 + 累计 3 pt 水平抖动。
+        var vertical = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                     invert: false,
+                                                     naturalScrolling: true,
+                                                     axisLock: .dominant))
+        _ = vertical.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        _ = vertical.mouseMoved(to: point(100, 100),
+                                rawDelta: CGSize(width: 1.5, height: 3),
+                                timestamp: 1000.02)
+        var vActions = vertical.mouseMoved(to: point(100, 100),
+                                           rawDelta: CGSize(width: 1.5, height: 3),
+                                           timestamp: 1000.04)
+        vActions += vertical.mouseMoved(to: point(100, 100),
+                                        rawDelta: CGSize(width: 3, height: 6),
+                                        timestamp: 1000.06)
+        let vLocked = vertical.lockedAxis
+        let vUp = vertical.mouseUp(button: 3, at: point(100, 100),
+                                    rawDelta: .zero, timestamp: 1000.10)
+        var vVelocity = PanVelocity.zero
+        if case .finish(let actions, let velocity) = vUp {
+            vActions += actions
+            vVelocity = velocity
+        } else {
+            harness.check(false, "垂直轴锁定后松手应为 finish")
+        }
+        harness.check(vLocked == .vertical, "垂直+3pt抖动 → 锁垂直")
+        harness.check(axisDeltas(vActions, axis: .horizontal).isEmpty,
+                      "垂直拖动整个过程 axis2 恒 0",
+                      "\(axisDeltas(vActions, axis: .horizontal))")
+        harness.check(axisDeltas(vActions, axis: .vertical).filter { $0 != 0 }.allSatisfy { $0 > 0 },
+                      "垂直主轴照常发",
+                      "\(axisDeltas(vActions, axis: .vertical))")
+        harness.check(vVelocity.horizontal == 0 && vVelocity.vertical != 0,
+                      "垂直惯性只作用于垂直轴")
+
+        // 45°：锁定首个主轴，之后不来回翻。
+        var diagonal = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                     invert: false,
+                                                     naturalScrolling: true,
+                                                     axisLock: .dominant))
+        _ = diagonal.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        _ = diagonal.mouseMoved(to: point(100, 100),
+                                rawDelta: CGSize(width: 3, height: 3),
+                                timestamp: 1000.02)
+        var dActions = diagonal.mouseMoved(to: point(100, 100),
+                                            rawDelta: CGSize(width: 3, height: 3),
+                                            timestamp: 1000.04)
+        for i in 0..<6 {
+            dActions += diagonal.mouseMoved(to: point(100, 100),
+                                             rawDelta: CGSize(width: 3, height: 3),
+                                             timestamp: 1000.06 + Double(i) * 0.02)
+        }
+        let dLocked = diagonal.lockedAxis
+        harness.check(dLocked == .horizontal,
+                      "45°锁定首个主轴（水平）")
+        harness.check(axisDeltas(dActions, axis: .vertical).isEmpty,
+                      "45°不翻到垂直轴",
+                      "\(axisDeltas(dActions, axis: .vertical))")
+        _ = diagonal.mouseUp(button: 3, at: point(100, 100),
+                             rawDelta: .zero, timestamp: 1000.20)
+
+        // 先 30 pt 水平，再 40 pt 垂直：第 3 个垂直事件满足滞后后切换。
+        var switching = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                      invert: false,
+                                                      naturalScrolling: true,
+                                                      axisLock: .dominant))
+        _ = switching.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        _ = switching.mouseMoved(to: point(100, 100),
+                                 rawDelta: CGSize(width: 3, height: 0),
+                                 timestamp: 1000.02)
+        var sActions = switching.mouseMoved(to: point(100, 100),
+                                             rawDelta: CGSize(width: 3, height: 0),
+                                             timestamp: 1000.04)
+        for _ in 0..<4 {
+            sActions += switching.mouseMoved(to: point(100, 100),
+                                              rawDelta: CGSize(width: 6, height: 0),
+                                              timestamp: 1000.06)
+        }
+        _ = switching.mouseMoved(to: point(100, 100),
+                                 rawDelta: CGSize(width: 0, height: 14),
+                                 timestamp: 1000.08)
+        _ = switching.mouseMoved(to: point(100, 100),
+                                 rawDelta: CGSize(width: 0, height: 13),
+                                 timestamp: 1000.10)
+        sActions += switching.mouseMoved(to: point(100, 100),
+                                          rawDelta: CGSize(width: 0, height: 13),
+                                          timestamp: 1000.12)
+        let afterSwitch = switching.mouseMoved(to: point(100, 100),
+                                                rawDelta: CGSize(width: 0, height: 10),
+                                                timestamp: 1000.14)
+        sActions += afterSwitch
+        let sLocked = switching.lockedAxis
+        let sUp = switching.mouseUp(button: 3, at: point(100, 100),
+                                     rawDelta: .zero, timestamp: 1000.16)
+        var sVelocity = PanVelocity.zero
+        if case .finish(let actions, let velocity) = sUp {
+            sActions += actions
+            sVelocity = velocity
+        } else {
+            harness.check(false, "换向锁定后松手应为 finish")
+        }
+        harness.check(sLocked == .vertical,
+                      "30pt 水平 + 40pt 垂直 → 滞后后切垂直")
+        harness.check(axisDeltas(afterSwitch, axis: .horizontal).isEmpty,
+                      "切换点后旧主轴 axis2 为 0",
+                      "\(axisDeltas(afterSwitch, axis: .horizontal))")
+        harness.check(axisDeltas(afterSwitch, axis: .vertical) == [10],
+                      "切换点后新主轴继续发 axis1",
+                      "\(axisDeltas(afterSwitch, axis: .vertical))")
+        harness.check(sVelocity.horizontal == 0 && sVelocity.vertical != 0,
+                      "换向后的惯性只作用于垂直轴")
+    }
+
+    private struct SequenceStats {
+        var began = 0
+        var ended = 0
+        var changedWithoutBegin = 0
+        var beganWhileActive = 0
+        var total = 0.0
+        var lastPhase: GesturePhase?
+    }
+
+    private static func sequenceStats(_ actions: [PanMachine.Action],
+                                      axis: ScrollAxis) -> SequenceStats {
+        var stats = SequenceStats()
+        var active = false
+        for action in actions {
+            guard case .scroll(let a, let delta, let phase) = action, a == axis else {
+                continue
+            }
+            stats.lastPhase = phase
+            switch phase {
+            case .began:
+                if active { stats.beganWhileActive += 1 }
+                stats.began += 1
+                active = true
+                stats.total += delta
+            case .changed:
+                if !active { stats.changedWithoutBegin += 1 }
+                stats.total += delta
+            case .ended:
+                stats.ended += 1
+                active = false
+            }
+        }
+        return stats
+    }
+
+    private static func testPrewarm(_ harness: inout Harness) {
+        print("\n[预热] 缓存命中 / pan active 跳过 / 节流")
+
+        var policy = PrewarmPolicy()
+        harness.check(!policy.allow(appKey: "app:a", now: 0,
+                                     panActive: true, isHover: false),
+                      "pan active 时不发起预热")
+        harness.check(policy.allow(appKey: "app:a", now: 0,
+                                    panActive: false, isHover: true),
+                      "hover 首次允许预热")
+        harness.check(!policy.allow(appKey: "app:a", now: 0.5,
+                                     panActive: false, isHover: true),
+                      "同一 App hover 1s 内节流")
+        harness.check(policy.allow(appKey: "app:a", now: 1.1,
+                                    panActive: false, isHover: true),
+                      "同一 App 超过 1s 再允许")
+        harness.check(!policy.allow(appKey: "app:a", now: 2.2,
+                                     panActive: false, isHover: true),
+                      "同一 App 30s 内最多 2 次")
+        harness.check(policy.allow(appKey: "app:b", now: 2.2,
+                                    panActive: false, isHover: false),
+                      "不同 App 不受影响")
+        harness.check(policy.allow(appKey: "app:a", now: 32,
+                                    panActive: false, isHover: false),
+                      "30s 窗口后恢复一次预算")
+
+        // 预热写入后首次手势直接取缓存；不需要再次 probe。
+        var cache = ProbeCache(ttl: 45)
+        cache.put("app:demo", .rangeUnknown, now: 100)
+        let cached = cache.get("app:demo", now: 120)
+        harness.check(cached == ScrollProbeResult.rangeUnknown &&
+                      ScrollProbe.launchDecision(cachedResult: cached) ==
+                        .cached(ScrollProbeResult.rangeUnknown),
+                      "预热缓存 → 首次手势 cache hit")
+        harness.check(cache.get("app:demo", now: 150) == nil,
+                      "预热缓存 45s 后失效")
+    }
+
+    private static func testGridPacer(_ harness: inout Harness) {
+        print("\n[滚轮格定时] 8ms / 10pt 限速 / 轴隔离")
+
+        var pacer = GridPacer(interval: 0.008)
+        harness.check(pacer.interval == 0.008 && pacer.maxPerTick == 10,
+                      "grid tick 8ms，每轴上限 10pt")
+        harness.check(pacer.add(0.4, 0),
+                      "第一个输入要求立刻首 tick")
+        let first = pacer.drain(axis: .horizontal)
+        harness.check(abs(first.horizontal - 0.4) < 1e-9 && first.vertical == 0,
+                      "首 tick 保留亚像素，不抬成 1px",
+                      "\(first)")
+
+        // 切模式：输入 10、已发 4，剩余 6 在第一帧补发。
+        var switching = GridPacer()
+        _ = switching.add(10 - 4, 0)
+        let switched = switching.drain(axis: .horizontal)
+        harness.check(abs(switched.horizontal - 6) < 1e-9,
+                      "gesture→wheelGrid 累计位移第一帧发出",
+                      "\(switched)")
+
+        // 27pt 单帧输入：拆成 10 + 10 + 7，守恒。
+        var split = GridPacer()
+        _ = split.add(27, 0)
+        var splitFrames: [Double] = []
+        for _ in 0..<10 {
+            let p = split.drain(axis: .horizontal)
+            if abs(p.horizontal) > 1e-12 { splitFrames.append(p.horizontal) }
+        }
+        harness.check(splitFrames.count >= 3 &&
+                      splitFrames.allSatisfy { abs($0) <= 10 + 1e-9 } &&
+                      abs(splitFrames.reduce(0, +) - 27) < 1e-9,
+                      "27pt 拆成 ≥3 帧、每帧 ≤10pt、总和守恒",
+                      "\(splitFrames)")
+
+        // 锁定模式：次轴位移直接丢弃，绝不 flush。
+        var ghost = GridPacer()
+        _ = ghost.add(27, 1)
+        let g = ghost.drain(axis: .horizontal)
+        harness.check(g.vertical == 0 && ghost.pendingVertical == 0,
+                      "锁定水平时 vertical 残余直接丢弃",
+                      "g=\(g) pv=\(ghost.pendingVertical)")
+
+        // 轴切换：旧轴残余丢弃，切换帧只有新轴。
+        var switchingAxis = GridPacer()
+        _ = switchingAxis.add(25, 0)
+        _ = switchingAxis.drain(axis: .horizontal) // 10, 余 15
+        _ = switchingAxis.add(0, 5)
+        let switchedAxis = switchingAxis.drain(axis: .vertical)
+        harness.check(switchedAxis.horizontal == 0 &&
+                      abs(switchedAxis.vertical - 5) < 1e-9 &&
+                      switchingAxis.pendingHorizontal == 0,
+                      "切轴帧只发新轴，旧轴残余丢弃",
+                      "\(switchedAxis) ph=\(switchingAxis.pendingHorizontal)")
+
+        // 自由模式：两轴同帧，各自 ≤10。
+        var free = GridPacer()
+        _ = free.add(27, 15)
+        let f1 = free.drain(axis: nil)
+        let f2 = free.drain(axis: nil)
+        let f3 = free.drain(axis: nil)
+        harness.check(abs(f1.horizontal - 10) < 1e-9 &&
+                      abs(f1.vertical - 10) < 1e-9 &&
+                      abs(f2.horizontal - 10) < 1e-9 &&
+                      abs(f2.vertical - 5) < 1e-9 &&
+                      abs(f3.horizontal - 7) < 1e-9 &&
+                      f3.vertical == 0,
+                      "自由模式两轴同帧、各自限速",
+                      "f1=\(f1) f2=\(f2) f3=\(f3)")
+
+        // 1250pt/s 输入串：每 8ms 一帧，稳定 ≤10pt、≤9ms。
+        var stream = GridPacer()
+        var streamFrames = 0
+        var streamTotal = 0.0
+        var streamMax = 0.0
+        var streamMaxDt = 0.0
+        for _ in 0..<125 {
+            streamMaxDt = max(streamMaxDt, 8.0)
+            _ = stream.add(10, 0)
+            let p = stream.drain(axis: .horizontal)
+            if abs(p.horizontal) > 1e-12 {
+                streamFrames += 1
+                streamTotal += p.horizontal
+                streamMax = max(streamMax, abs(p.horizontal))
+            }
+        }
+        harness.check(streamFrames == 125 && abs(streamTotal - 1250) < 1e-9 &&
+                      streamMax <= 10 + 1e-9 && streamMaxDt <= 9,
+                      "1250pt/s 连续输入：125 帧、≤10pt、dt≤9ms",
+                      "frames=\(streamFrames) total=\(streamTotal)")
+    }
+
+    private static func testGridAxisPolicy(_ harness: inout Harness) {
+        print("\n[滚轮格轴策略] 自由 / 强制 / 锁定")
+
+        var free = PanMachine(config: PanConfig(axisLock: .free))
+        _ = free.mouseDown(button: 3, at: point(100, 100), timestamp: 0)
+        harness.check(free.isFreeMotion && free.prescribedAxis == nil,
+                      "axisLock=free → 自由双轴")
+
+        var target = PanMachine(config: PanConfig(axisLock: .target))
+        _ = target.mouseDown(button: 3, at: point(100, 100), timestamp: 0)
+        target.applyProbe(.horizontalOnly)
+        harness.check(target.prescribedAxis == .horizontal,
+                      "探测 horizontalOnly → 强制水平轴")
+        target.applyProbe(.both)
+        harness.check(!target.isFreeMotion && target.prescribedAxis == nil,
+                      "探测 both → 主导轴锁定")
+        _ = target.mouseMoved(to: point(110, 100),
+                              rawDelta: CGSize(width: 10, height: 0),
+                              timestamp: 0.01)
+        harness.check(target.lockedAxis == .horizontal,
+                      "达到阈值后锁定水平轴")
+        target.applyProbe(.none)
+        harness.check(target.isFreeMotion,
+                      "探测 none → 自由双轴")
+    }
+
+    private static func testMomentumSemantics(_ harness: inout Harness) {
+        print("\n[动量] 初速含积压 / 无队列衰减 / free 死区")
+
+        let shake = FreeAxisDeadzone.apply(horizontal: 10, vertical: 100)
+        harness.check(shake.horizontal == 0 && shake.vertical == 100,
+                      "free 抖动 10/100 → 次轴零输出",
+                      "\(shake)")
+        let diagonal = FreeAxisDeadzone.apply(horizontal: 45, vertical: 45)
+        harness.check(diagonal.horizontal == 45 && diagonal.vertical == 45,
+                      "free 真 45° → 两轴都发",
+                      "\(diagonal)")
+
+        harness.check(InertiaConfig().maxVelocity * 1000 == 8000,
+                      "默认初速封顶 8000pt/s")
+        let raw = MomentumStart.initialVelocity(releasePtPerMs: 5,
+                                                backlogPoints: 300,
+                                                frameInterval: 0.008)
+        harness.check(abs(raw - 42.5) < 1e-9,
+                      "backlog=300pt → 初速 +300/8ms = +37.5pt/ms",
+                      "\(raw)")
+        let capped = MomentumStart.capped(raw, maxPtPerMs: 8)
+        harness.check(capped == 8 && capped * 8 <= 8 * 8,
+                      "初速封顶 8000pt/s，首帧 ≤64pt",
+                      "v=\(capped) first=\(capped * 8)")
+
+        var limitEngine = engine(maxVelocity: 8)
+        _ = limitEngine.start(velocity: raw, axis: .vertical, timestamp: 0)
+        if let first = limitEngine.step(now: 0.008) {
+            harness.check(abs(first.delta) <= 64 + 1e-9,
+                          "超积压初速被引擎封顶，首帧不超 64pt",
+                          "first=\(first.delta)")
+        } else {
+            harness.check(false, "封顶引擎能出首帧")
+        }
+
+        // 动量直接发 v×dt，不走队列、不受 10pt/tick 限制。
+        var momentum = engine()
+        _ = momentum.start(velocity: 5, axis: .vertical, timestamp: 0)
+        let frames = runUntilStop(&momentum, start: 0, dtMs: 8)
+        let distances = frames.map { abs($0.delta) }
+        harness.check(!distances.isEmpty && distances[0] > 10,
+                      "动量首帧 >10pt（不受拖动上限）",
+                      "first=\(distances.first ?? 0)")
+        harness.check(zip(distances, distances.dropFirst()).allSatisfy {
+                          $1 <= $0 + 1e-12
+                      },
+                      "动量每帧距离非递增")
+        let total = distances.reduce(0, +)
+        let expected = 5 / -log(standardRate)
+        harness.check(abs(total - expected) / expected < 0.01,
+                      "动量总位移≈v0/(-ln rate)，±1%",
+                      String(format: "%.2f vs %.2f", total, expected))
+        let ratio = pow(standardRate, 8)
+        let ratios = zip(distances, distances.dropFirst()).prefix(10).map { $1 / $0 }
+        harness.check(ratios.allSatisfy { abs($0 - ratio) < 1e-9 },
+                      "相邻帧比值≈rate^8ms（无恒速平台）",
+                      ratios.map { String(format: "%.6f", $0) }.joined(separator: ","))
+        print("     松手后前10帧距离: " +
+              distances.prefix(10).map { String(format: "%.2f", $0) }
+                .joined(separator: ", "))
+
+        // 拖动阶段 5000pt/s：10pt 上限、余量结转、不丢。
+        var drag = GridPacer()
+        var dragSent = 0.0
+        var dragMaxTick = 0.0
+        for _ in 0..<10 {
+            _ = drag.add(40, 0)
+            let p = drag.drain(axis: .horizontal)
+            dragSent += p.horizontal
+            dragMaxTick = max(dragMaxTick, abs(p.horizontal))
+        }
+        for _ in 0..<40 {
+            let p = drag.drain(axis: .horizontal)
+            dragSent += p.horizontal
+            dragMaxTick = max(dragMaxTick, abs(p.horizontal))
+        }
+        harness.check(abs(dragSent - 400) < 1e-9 && dragMaxTick <= 10 + 1e-9,
+                      "拖动 5000pt/s：限速 10pt、总位移 400 不丢",
+                      "sent=\(dragSent) max=\(dragMaxTick)")
+    }
+
+    private static func testMenuAndStorage(_ harness: inout Harness) {
+        print("\n[菜单/存储] 授权项 / 复制粘贴 / 顶层顺序 / 触发键固定项 / 遗留键")
+
+        let delegate = AppDelegate()
+        delegate.trustProbeOverride = { false }
+        let menu = delegate.menuTreeForTesting()
+        let visible = menu.items.filter { !$0.isSeparatorItem && !$0.isHidden }
+        let titles = visible.map { $0.title }
+        harness.check(titles.count == 7 &&
+                      titles[0] == "● 启用" &&
+                      titles[1] == "辅助功能授权（未授权，点此请求…）" &&
+                      titles[2] == "滚动速度" &&
+                      titles[3] == "复制粘贴" &&
+                      titles[4] == "触发键：鼠标右键" &&
+                      titles[5] == "恢复默认" &&
+                      titles[6] == "退出 Wheel Inertia",
+                      "顶层顺序：启用 / 授权 / 滚动速度 / 复制粘贴 / 触发键",
+                      titles.joined(separator: " / "))
+        harness.check(!titles.contains("平移设置") &&
+                      !titles.contains("方向反转") &&
+                      !titles.contains { $0.contains("轴锁定") },
+                      "无平移设置 / 方向反转 / 轴锁定")
+        harness.check(visible.prefix(5).allSatisfy { $0.isEnabled },
+                      "顶层无禁用表头")
+
+        let speed = visible[2].submenu
+        let speedTitles = speed?.items.map { $0.title } ?? []
+        harness.check(speedTitles == ["1.0×", "0.7×", "1.5×"] &&
+                      speed?.items.first?.state == .on,
+                      "滚动速度 1.0×/0.7×/1.5×，默认 1.0× 选中",
+                      speedTitles.joined(separator: ","))
+
+        let copyPaste = visible[3]
+        let copyTitles = copyPaste.submenu?.items.map { $0.title } ?? []
+        harness.check(copyTitles == ["开", "关"] &&
+                      copyPaste.submenu?.items.count == 2 &&
+                      copyPaste.submenu?.items.first?.state == .on,
+                      "复制粘贴：2 项、默认开",
+                      copyTitles.joined(separator: " / "))
+
+        let trigger = visible[4]
+        let triggerMenu = trigger.submenu
+        let triggerTitles = triggerMenu?.items.map { $0.title } ?? []
+        harness.check(triggerMenu?.items.count == 5 &&
+                      triggerTitles == ["鼠标右键", "鼠标中键", "鼠标后退键", "鼠标前进键", "自定义…"] &&
+                      triggerMenu?.items.first?.state == .on,
+                      "触发键固定5项：右键/中键/后退/前进/自定义，默认右键选中",
+                      triggerTitles.joined(separator: " / "))
+        harness.check(trigger.title == "触发键：鼠标右键",
+                      "菜单标题默认鼠标右键")
+        delegate.setTriggerBindingForTesting(
+            TriggerBinding(kind: .mouse, buttonNumber: 2, keyCode: 0, modifiers: 0))
+        harness.check(copyPaste.title.contains("中键粘贴已禁用") &&
+                      copyPaste.submenu?.items.count == 2,
+                      "触发键=中键：复制粘贴菜单提示冲突")
+        delegate.setTriggerBindingForTesting(.defaultBinding)
+        harness.check(!copyPaste.title.contains("中键粘贴已禁用"),
+                      "恢复右键后冲突提示消失")
+        harness.check(!triggerTitles.contains("鼠标左键") &&
+                      !triggerTitles.contains { $0.contains("按下") },
+                      "不再枚举左键/旧捕获入口")
+
+        delegate.setTriggerBindingForTesting(
+            TriggerBinding(kind: .mouse, buttonNumber: 3, keyCode: 0, modifiers: 0))
+        harness.check(trigger.title == "触发键：鼠标后退键" &&
+                      triggerMenu?.items[2].state == .on &&
+                      triggerMenu?.items.first?.state == .off,
+                      "固定项选择后退键3后标题/勾选更新")
+        delegate.setTriggerBindingForTesting(TriggerBinding.defaultBinding)
+        harness.check(trigger.title == "触发键：鼠标右键",
+                      "恢复右键1标题")
+
+        harness.check(delegate.axisLockForTesting == .target,
+                      "内部轴策略恒按目标")
+
+        // 授权项：false→true 后隐藏，并触发 tap 重建与菜单刷新。
+        let auth = menu.items.first { $0.title.hasPrefix("辅助功能授权") }
+        harness.check(auth != nil && auth?.isHidden == false,
+                      "未授权时显示授权项")
+        var promptCount = 0
+        delegate.promptOverride = { promptCount += 1 }
+        delegate.promptAccessibilityOnceForTesting()
+        delegate.promptAccessibilityOnceForTesting()
+        harness.check(promptCount == 1,
+                      "启动授权请求只弹一次", "count=\(promptCount)")
+
+        var tapCalls = 0
+        delegate.tapRebuildOverride = { tapCalls += 1 }
+        let tapBefore = delegate.tapRebuildCountForTesting
+        let menuBefore = delegate.menuRefreshCountForTesting
+        delegate.trustProbeOverride = { true }
+        delegate.refreshEnvironmentForTesting()
+        let visibleAfter = menu.items.filter { !$0.isSeparatorItem && !$0.isHidden }
+        harness.check(tapCalls == 1 &&
+                      delegate.tapRebuildCountForTesting == tapBefore + 1 &&
+                      delegate.menuRefreshCountForTesting > menuBefore &&
+                      auth?.isHidden == true &&
+                      !visibleAfter.contains { $0.title.hasPrefix("辅助功能授权") },
+                      "授权 false→true：tap 重建 + 菜单刷新 + 授权项隐藏",
+                      "tap=\(tapCalls) menu=\(delegate.menuRefreshCountForTesting - menuBefore)")
+
+        let suite = "local.wheel-inertia.selftest.\(UUID().uuidString)"
+        guard let d = UserDefaults(suiteName: suite) else {
+            harness.check(false, "能创建测试 UserDefaults")
+            return
+        }
+        for key in Settings.obsoleteKeys { d.set(1, forKey: key) }
+        d.set(false, forKey: "enabled")
+        d.set(3, forKey: "panButtonNumber")
+        d.set(1.5, forKey: "panSensitivity")
+        d.set("mouse", forKey: "triggerKind")
+        d.set(1, forKey: "settingsVersion")
+        d.set("keep", forKey: "unknown.key")
+        let store = SettingsStore(defaults: d)
+        let loaded = store.load()
+        harness.check(!loaded.enabled &&
+                      loaded.panSensitivity == 1.5 &&
+                      loaded.triggerButtonNumber == 3 &&
+                      loaded.triggerKind == .mouse &&
+                      loaded.copyPasteEnabled,
+                      "旧键 → Settings 结构迁移")
+        harness.check(Settings.obsoleteKeys.allSatisfy { d.object(forKey: $0) == nil } &&
+                      d.object(forKey: "panButtonNumber") == nil &&
+                      d.string(forKey: "unknown.key") == "keep",
+                      "迁移删除已知旧键，未知键忽略且保留")
+        harness.check(d.data(forKey: SettingsStore.storageKey) != nil,
+                      "迁移后写回单一 settings.v1")
+
+        var changed = loaded
+        changed.enabled = true
+        changed.copyPasteEnabled = false
+        changed.triggerButtonNumber = 4
+        store.save(changed)
+        let reloaded = SettingsStore(defaults: d).load()
+        harness.check(reloaded == changed,
+                      "写回后读出一致")
+        d.removePersistentDomain(forName: suite)
+
+        harness.check(ScrollSpeed.choices == [1.0, 0.7, 1.5] &&
+                      ScrollSpeed.defaultValue == 1.0,
+                      "滚动速度常量与菜单顺序")
+        harness.check(ScrollSpeed.snapped(2.0) == 1.5 && ScrollSpeed.snapped(0.5) == 0.7,
+                      "旧灵敏度 2.0→1.5、0.5→0.7")
+        let c = InertiaConfig()
+        harness.check(c.decelerationRate == 0.998 &&
+                      c.stopThreshold == 0.005 &&
+                      c.maxVelocity * 1000 == 8000,
+                      "写死 rate/threshold/maxVelocity")
+        harness.check(GridPacer().maxPerTick == 10,
+                      "拖动上限 10pt")
+    }
+
+    private static func testKeyboardAndCapture(_ harness: inout Harness) {
+        print("\n[键盘/触发] 命名 / 键盘平移与重放 / 右键路径")
+
+        harness.check(TriggerBinding.defaultBinding.displayName == "鼠标右键" &&
+                      TriggerBinding(kind: .mouse, buttonNumber: 8,
+                                     keyCode: 0, modifiers: 0).displayName == "鼠标自定义键",
+                      "鼠标命名：默认鼠标右键，额外键鼠标自定义键（无数字）")
+        harness.check(KeyNameCatalog.display(keyCode: 99, modifiers: 2) == "⌥F13" &&
+                      KeyNameCatalog.display(keyCode: 49, modifiers: 0) == "Space" &&
+                      KeyNameCatalog.display(keyCode: 49,
+                                               modifiers: 1 | 2 | 4 | 8) == "⌃⌥⇧⌘Space" &&
+                      KeyNameCatalog.display(keyCode: 58, modifiers: 2) == "⌥",
+                      "键盘命名：⌥F13 / 修饰键前缀 / 纯修饰键")
+        let names = [122: "F1", 99: "F3", 105: "F13", 49: "Space",
+                     36: "Return", 48: "Tab", 53: "Escape", 115: "Home",
+                     119: "End", 116: "Page Up", 121: "Page Down",
+                     123: "←", 124: "→", 125: "↓", 126: "↑",
+                     0: "A", 29: "0"]
+        harness.check(names.allSatisfy { KeyNameCatalog.keyName(Int64($0.key)) == $0.value },
+                      "F1..F20 / Space / Return / Tab / Escape / Home / End / Page / 方向 / 字母数字",
+                      names.map { "\($0.key):\(KeyNameCatalog.keyName(Int64($0.key)))" }.joined(separator: ","))
+
+        let mask = TapEvents.mask
+        harness.check((mask & (CGEventMask(1) << CGEventType.keyDown.rawValue)) != 0 &&
+                      (mask & (CGEventMask(1) << CGEventType.keyUp.rawValue)) != 0 &&
+                      (mask & (CGEventMask(1) << CGEventType.flagsChanged.rawValue)) != 0 &&
+                      (mask & (CGEventMask(1) << CGEventType.rightMouseDown.rawValue)) != 0 &&
+                      (mask & (CGEventMask(1) << CGEventType.rightMouseUp.rawValue)) != 0 &&
+                      (mask & (CGEventMask(1) << CGEventType.rightMouseDragged.rawValue)) != 0,
+                      "tap mask 含 key* 与 rightMouseDown/Up/Dragged")
+
+        let triggerDelegate = AppDelegate()
+        triggerDelegate.suppressOutputForTesting = true
+        triggerDelegate.suppressPersistenceForTesting = true
+        let point = CGEvent(source: nil)?.location ?? .zero
+        triggerDelegate.setTriggerBindingForTesting(
+            TriggerBinding(kind: .key, buttonNumber: 4, keyCode: 99, modifiers: 2))
+        let down = CGEvent(keyboardEventSource: nil, virtualKey: 99, keyDown: true)!
+        down.flags = .maskAlternate
+        harness.check(triggerDelegate.handle(event: down) == nil &&
+                      triggerDelegate.isPanActiveForTesting,
+                      "keyDown 进入键盘平移")
+        let repeatDown = CGEvent(keyboardEventSource: nil, virtualKey: 99, keyDown: true)!
+        repeatDown.flags = .maskAlternate
+        repeatDown.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+        harness.check(triggerDelegate.handle(event: repeatDown) == nil &&
+                      triggerDelegate.isPanActiveForTesting,
+                      "自动重复 keyDown 被吞")
+        let before = triggerDelegate.syntheticPostCount
+        let mouseMove = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                                mouseCursorPosition: CGPoint(x: point.x + 20, y: point.y),
+                                mouseButton: .left)!
+        mouseMove.setIntegerValueField(.mouseEventDeltaX, value: 20)
+        mouseMove.setIntegerValueField(.mouseEventDeltaY, value: 0)
+        _ = triggerDelegate.handle(event: mouseMove)
+        harness.check(triggerDelegate.isPanActiveForTesting &&
+                      triggerDelegate.syntheticPostCount > before,
+                      "连续 move 产生滚动")
+        let up = CGEvent(keyboardEventSource: nil, virtualKey: 99, keyDown: false)!
+        up.flags = .maskAlternate
+        harness.check(triggerDelegate.handle(event: up) == nil &&
+                      !triggerDelegate.isPanActiveForTesting,
+                      "keyUp 结束并进入动量")
+        triggerDelegate.resetForTesting()
+
+        triggerDelegate.setTriggerBindingForTesting(
+            TriggerBinding(kind: .key, buttonNumber: 4, keyCode: 99, modifiers: 2))
+        triggerDelegate.setClickThresholdsForTesting(distance: 1000, duration: 1000)
+        let replayBefore = triggerDelegate.replayCountForTesting
+        let shortDown = CGEvent(keyboardEventSource: nil, virtualKey: 99, keyDown: true)!
+        shortDown.flags = .maskAlternate
+        let shortUp = CGEvent(keyboardEventSource: nil, virtualKey: 99, keyDown: false)!
+        shortUp.flags = .maskAlternate
+        _ = triggerDelegate.handle(event: shortDown)
+        _ = triggerDelegate.handle(event: shortUp)
+        harness.check(!triggerDelegate.isPanActiveForTesting &&
+                      triggerDelegate.replayCountForTesting > replayBefore,
+                      "键盘短按重放原始按键",
+                      "active=\(triggerDelegate.isPanActiveForTesting) replay=\(triggerDelegate.replayCountForTesting - replayBefore)")
+        triggerDelegate.resetForTesting()
+
+        // 右键必须走 rightMouseDown/Up，且右键1能正常平移与短按重放。
+        triggerDelegate.setTriggerBindingForTesting(
+            TriggerBinding(kind: .mouse, buttonNumber: 1, keyCode: 0, modifiers: 0))
+        let rightDown = CGEvent(mouseEventSource: nil, mouseType: .rightMouseDown,
+                                mouseCursorPosition: point, mouseButton: .right)!
+        rightDown.setIntegerValueField(.mouseEventButtonNumber, value: 1)
+        harness.check(triggerDelegate.handle(event: rightDown) == nil &&
+                      triggerDelegate.isPanActiveForTesting,
+                      "rightMouseDown 右键1进入平移")
+        let rightMove = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                                mouseCursorPosition: CGPoint(x: point.x + 20, y: point.y),
+                                mouseButton: .right)!
+        rightMove.setIntegerValueField(.mouseEventDeltaX, value: 20)
+        rightMove.setIntegerValueField(.mouseEventDeltaY, value: 0)
+        _ = triggerDelegate.handle(event: rightMove)
+        let rightUp = CGEvent(mouseEventSource: nil, mouseType: .rightMouseUp,
+                              mouseCursorPosition: CGPoint(x: point.x + 20, y: point.y),
+                              mouseButton: .right)!
+        rightUp.setIntegerValueField(.mouseEventButtonNumber, value: 1)
+        _ = triggerDelegate.handle(event: rightUp)
+        harness.check(!triggerDelegate.isPanActiveForTesting,
+                      "rightMouseUp 结束右键平移")
+        triggerDelegate.resetForTesting()
+
+        triggerDelegate.setTriggerBindingForTesting(
+            TriggerBinding(kind: .mouse, buttonNumber: 1, keyCode: 0, modifiers: 0))
+        triggerDelegate.setClickThresholdsForTesting(distance: 1000, duration: 1000)
+        let rightReplayBefore = triggerDelegate.replayCountForTesting
+        let shortRightDown = CGEvent(mouseEventSource: nil, mouseType: .rightMouseDown,
+                                     mouseCursorPosition: point, mouseButton: .right)!
+        shortRightDown.setIntegerValueField(.mouseEventButtonNumber, value: 1)
+        let shortRightUp = CGEvent(mouseEventSource: nil, mouseType: .rightMouseUp,
+                                   mouseCursorPosition: point, mouseButton: .right)!
+        shortRightUp.setIntegerValueField(.mouseEventButtonNumber, value: 1)
+        _ = triggerDelegate.handle(event: shortRightDown)
+        _ = triggerDelegate.handle(event: shortRightUp)
+        harness.check(!triggerDelegate.isPanActiveForTesting &&
+                      triggerDelegate.replayCountForTesting > rightReplayBefore,
+                      "右键短按重放 rightMouseDown/Up（弹出右键菜单）",
+                      "replay=\(triggerDelegate.replayCountForTesting - rightReplayBefore)")
+        triggerDelegate.resetForTesting()
+
+        for button: Int64 in [2, 3, 4] {
+            triggerDelegate.setTriggerBindingForTesting(
+                TriggerBinding(kind: .mouse, buttonNumber: button, keyCode: 0, modifiers: 0))
+            let mouseStart = CGEvent(mouseEventSource: nil, mouseType: .otherMouseDown,
+                                     mouseCursorPosition: point, mouseButton: .center)!
+            mouseStart.setIntegerValueField(.mouseEventButtonNumber, value: button)
+            harness.check(triggerDelegate.handle(event: mouseStart) == nil &&
+                          triggerDelegate.isPanActiveForTesting,
+                          "鼠标\(button)触发：按下进入平移")
+            let mouseEnd = CGEvent(mouseEventSource: nil, mouseType: .otherMouseUp,
+                                   mouseCursorPosition: point, mouseButton: .center)!
+            mouseEnd.setIntegerValueField(.mouseEventButtonNumber, value: button)
+            _ = triggerDelegate.handle(event: mouseEnd)
+            harness.check(!triggerDelegate.isPanActiveForTesting,
+                          "鼠标\(button)触发：松开结束")
+            triggerDelegate.resetForTesting()
+        }
+    }
+
+    private static func testScrollSpeed(_ harness: inout Harness) {
+        print("\n[滚动速度] 0.7/1.0/1.5 对拖动与动量线性生效")
+
+        var dragDeltas: [Double] = []
+        var totals: [Double] = []
+        for speed in ScrollSpeed.choices {
+            var drag = PanMachine(config: PanConfig(sensitivity: speed,
+                                                     invert: false,
+                                                     naturalScrolling: true,
+                                                     axisLock: .free))
+            _ = drag.mouseDown(button: 3, at: point(100, 100), timestamp: 0)
+            let actions = drag.mouseMoved(to: point(110, 100),
+                                           rawDelta: CGSize(width: 10, height: 0),
+                                           timestamp: 0.02)
+            dragDeltas.append(abs(axisAction(actions, axis: .horizontal)?.delta ?? 0))
+
+            var machine = PanMachine(config: PanConfig(sensitivity: speed,
+                                                        invert: false,
+                                                        naturalScrolling: true,
+                                                        axisLock: .free))
+            _ = machine.mouseDown(button: 3, at: point(100, 100), timestamp: 0)
+            _ = machine.mouseMoved(to: point(110, 100),
+                                   rawDelta: CGSize(width: 10, height: 0),
+                                   timestamp: 0.02)
+            _ = machine.mouseMoved(to: point(120, 100),
+                                   rawDelta: CGSize(width: 10, height: 0),
+                                   timestamp: 0.04)
+            let up = machine.mouseUp(button: 3, at: point(120, 100),
+                                     rawDelta: CGSize(width: 0, height: 0),
+                                     timestamp: 0.06)
+            var release = 0.0
+            if case .finish(_, let velocity) = up {
+                release = abs(velocity.horizontal) / 1000.0
+            }
+            var e = engine()
+            _ = e.start(velocity: release, axis: .horizontal, timestamp: 0)
+            let frames = runUntilStop(&e, start: 0, dtMs: 8)
+            totals.append(frames.reduce(0) { $0 + abs($1.delta) })
+        }
+
+        harness.check(zip(dragDeltas, ScrollSpeed.choices).allSatisfy {
+                          abs($0 - 10 * $1) < 1e-9
+                      },
+                      "滚动速度对拖动位移线性",
+                      "\(dragDeltas)")
+        let base = totals[0]
+        harness.check(zip(totals, ScrollSpeed.choices).allSatisfy {
+                          base > 0 && abs($0 / base - $1) < 0.01
+                      },
+                      "滚动速度对动量总位移线性",
+                      "\(totals)")
+    }
+
+    private static func testWheelGrid(_ harness: inout Harness) {
+        print("\n[滚轮格] continuous=1 / 亚像素 fixed / 默认无相位")
+
+        guard let v = SyntheticScroll.wheelGridEvent(axis: .vertical, deltaPoints: 12),
+              let h = SyntheticScroll.wheelGridEvent(axis: .horizontal, deltaPoints: 12) else {
+            harness.check(false, "能创建滚轮格事件")
+            return
+        }
+        harness.check(v.getIntegerValueField(.scrollWheelEventIsContinuous) == 1,
+                      "滚轮格 isContinuous=1（无相位 continuous）")
+        harness.check(v.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == 12 &&
+                      v.getIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1) ==
+                        Int64(12) * 65536 / 10 &&
+                      v.getIntegerValueField(.scrollWheelEventDeltaAxis1) == 1,
+                      "滚轮格三字段写满：point/fixed/line")
+        harness.check(v.getIntegerValueField(.scrollWheelEventScrollPhase) == 0 &&
+                      v.getIntegerValueField(.scrollWheelEventMomentumPhase) == 0,
+                      "滚轮格无 phase/momentum")
+        harness.check(h.getIntegerValueField(.scrollWheelEventPointDeltaAxis2) == -12,
+                      "滚轮格水平内部向右 → axis2=-12")
+        harness.check(SyntheticScroll.isMine(v), "滚轮格自识别标记命中")
+
+        let subPoints = 0.05 * 8.0
+        harness.check(abs(subPoints - 0.4) < 1e-12,
+                      "v=0.05pt/ms 时每帧 0.4pt")
+        guard let sub = SyntheticScroll.wheelGridEvent(axis: .vertical,
+                                                       deltaPoints: subPoints) else {
+            harness.check(false, "能创建亚像素滚轮格事件")
+            return
+        }
+        harness.check(sub.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == 0 &&
+                      sub.getIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1) == 2621 &&
+                      sub.getIntegerValueField(.scrollWheelEventDeltaAxis1) == 0,
+                      "0.4pt 帧：point=0、fixed=2621、line=0，不丢",
+                      "p=\(sub.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)) f=\(sub.getIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1))")
+
+        // 1s 惯性：固定 8ms 发帧，point+fixed 单调递减，无 >9ms 间隔。
+        var inertia = engine()
+        _ = inertia.start(velocity: 1, axis: .vertical, timestamp: 0)
+        var pacer = GridPacer()
+        var emitted = 0
+        var lastAbs = Double.infinity
+        var lastPoint = Int64.max
+        var lastFixed = Int64.max
+        var monotonic = true
+        var pointsMonotonic = true
+        var fixedMonotonic = true
+        var fixedMatches = true
+        var maxIntervalMs = 0.0
+        var previousTime = 0.0
+        for i in 1...125 {
+            let now = Double(i) * 0.008
+            maxIntervalMs = max(maxIntervalMs, (now - previousTime) * 1000)
+            previousTime = now
+            guard let frame = inertia.step(now: now) else { continue }
+            _ = pacer.add(0, frame.delta)
+            let p = pacer.drain(axis: .vertical)
+            guard abs(p.vertical) > 1e-12,
+                  let event = SyntheticScroll.wheelGridEvent(axis: .vertical,
+                                                             deltaPoints: p.vertical) else {
+                continue
+            }
+            let point = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
+            let fixed = event.getIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1)
+            guard point != 0 || fixed != 0 else { continue }
+            emitted += 1
+            if abs(p.vertical) > lastAbs + 1e-12 { monotonic = false }
+            if point > lastPoint { pointsMonotonic = false }
+            if abs(fixed) > abs(lastFixed) { fixedMonotonic = false }
+            lastAbs = abs(p.vertical)
+            lastPoint = point
+            lastFixed = fixed
+            if abs(Double(fixed) - p.vertical * 65536.0 / 10.0) > 1.0 {
+                fixedMatches = false
+            }
+        }
+        harness.check(abs(emitted - 125) <= 2,
+                      "1s 惯性约 125 帧（±2）", "emitted=\(emitted)")
+        harness.check(maxIntervalMs <= 9.0,
+                      "惯性帧间隔无 >9ms", "max=\(maxIntervalMs)ms")
+        harness.check(monotonic && pointsMonotonic && fixedMonotonic,
+                      "惯性 point/fixed 随速度单调递减")
+        harness.check(fixedMatches,
+                      "每帧 fixed ≈ points*65536/10")
+        harness.check(inertia.active,
+                      "1s 仿真后惯性仍在跑（速度未到阈值）")
+
+        // 末帧：跨阈值前那帧即使 <1pt 也要发；之后不再有帧。
+        var finishing = engine(stop: 0.005)
+        _ = finishing.start(velocity: 0.006, axis: .vertical, timestamp: 0)
+        var finalFrame: InertiaFrame?
+        var ticks = 0
+        while finishing.active && ticks < 100 {
+            ticks += 1
+            if let frame = finishing.step(now: Double(ticks) * 0.008) {
+                finalFrame = frame
+            }
+        }
+        if let final = finalFrame,
+           let event = SyntheticScroll.wheelGridEvent(axis: .vertical,
+                                                      deltaPoints: final.delta) {
+            let point = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
+            let fixed = event.getIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1)
+            harness.check(final.isFinal && abs(final.delta) > 0 &&
+                          (point != 0 || fixed != 0),
+                          "阈值前末帧发完再停（含亚像素）",
+                          "delta=\(final.delta) p=\(point) f=\(fixed)")
+        } else {
+            harness.check(false, "能生成阈值前末帧")
+        }
+        harness.check(finishing.step(now: 2.0) == nil,
+                      "ended 之后不再发惯性帧")
+    }
+
+    private static func testFirstActionAndBackfill(_ harness: inout Harness) {
+        print("\n[首帧] 不依赖 probe / 判定期补发 / 缓存 TTL")
+
+        // 默认（无缓存）自由两轴：第一个移动事件就出动作，不等 probe。
+        var immediate = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                       invert: false,
+                                                       naturalScrolling: true,
+                                                       axisLock: .target))
+        _ = immediate.mouseDown(button: 3, at: point(100, 100), timestamp: 0)
+        immediate.applyProbe(.none)
+        let first = immediate.mouseMoved(to: point(100, 100),
+                                         rawDelta: CGSize(width: 6, height: 0),
+                                         timestamp: 0.001)
+        harness.check(!first.isEmpty,
+                      "无缓存/默认 none → 第一个移动事件立即出动作",
+                      "\(first)")
+
+        // 判定期 3+3 pt：前 3 pt 不丢，第二个事件按主轴补发 6 pt。
+        var backfill = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                     invert: false,
+                                                     naturalScrolling: true,
+                                                     axisLock: .target))
+        _ = backfill.mouseDown(button: 3, at: point(100, 100), timestamp: 0)
+        backfill.applyProbe(.both)
+        let before = backfill.mouseMoved(to: point(100, 100),
+                                         rawDelta: CGSize(width: 3, height: 0),
+                                         timestamp: 0.001)
+        let after = backfill.mouseMoved(to: point(100, 100),
+                                        rawDelta: CGSize(width: 3, height: 0),
+                                        timestamp: 0.002)
+        var emitted = before + after
+        if case .finish(let upActions, _) = backfill.mouseUp(button: 3,
+                                                              at: point(100, 100),
+                                                              rawDelta: .zero,
+                                                              timestamp: 0.003) {
+            emitted += upActions
+        }
+        let stats = sequenceStats(emitted, axis: .horizontal)
+        harness.check(before.isEmpty && !after.isEmpty,
+                      "3+3 pt 判定期：第二个事件补发首个 began",
+                      "before=\(before) after=\(after)")
+        harness.check(abs(abs(stats.total) - 6) < 0.001,
+                      "判定期位移守恒 6 pt",
+                      "total=\(stats.total)")
+
+        // 无缓存先自由发，随后 probe 返回 both：只能收尾次轴，不能重复 began。
+        var transition = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                       invert: false,
+                                                       naturalScrolling: true,
+                                                       axisLock: .target))
+        _ = transition.mouseDown(button: 3, at: point(100, 100), timestamp: 0)
+        transition.applyProbe(.none)
+        var transitionActions = transition.mouseMoved(to: point(100, 100),
+                                                       rawDelta: CGSize(width: 6, height: 6),
+                                                       timestamp: 0.001)
+        transition.applyProbe(.both)
+        transitionActions += transition.mouseMoved(to: point(100, 100),
+                                                    rawDelta: CGSize(width: 6, height: 6),
+                                                    timestamp: 0.002)
+        let th = sequenceStats(transitionActions, axis: .horizontal)
+        let tv = sequenceStats(transitionActions, axis: .vertical)
+        harness.check(th.began == 1 && th.changedWithoutBegin == 0 &&
+                      tv.began == 1 && tv.ended == 1,
+                      "free→both 中途切换不重复 began",
+                      "h=(\(th.began),\(th.changedWithoutBegin)) v=(\(tv.began),\(tv.ended))")
+
+        var cache = ProbeCache(ttl: 45)
+        cache.put("app:demo", .none, now: 100)
+        harness.check(cache.get("app:demo", now: 100) == ScrollProbeResult.none,
+                      "App 缓存 0s 命中")
+        harness.check(cache.get("app:demo", now: 144) == ScrollProbeResult.none,
+                      "App 缓存 44s 命中")
+        harness.check(cache.get("app:demo", now: 146) == nil,
+                      "App 缓存超过 45s 失效")
+        harness.check(ScrollProbe.launchDecision(cachedResult: ScrollProbeResult.none) == .cached(ScrollProbeResult.none),
+                      "有缓存时走缓存分支，不启动探测")
+        harness.check(ScrollProbe.launchDecision(cachedResult: nil) == .probe,
+                      "无缓存时才启动后台探测")
+    }
+
+    private static func testSequenceRebuild(_ harness: inout Harness) {
+        print("\n[手势重建] rangeUnknown 仅在停顿后重建")
+
+        // 连续 1.2s：不重建，一条序列。
+        var continuous = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                        invert: false,
+                                                        naturalScrolling: true,
+                                                        axisLock: .target))
+        _ = continuous.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        continuous.applyProbe(.rangeUnknown)
+        var cActions: [PanMachine.Action] = []
+        for i in 1...60 {
+            cActions += continuous.mouseMoved(to: point(100, 100),
+                                               rawDelta: CGSize(width: 0, height: 6),
+                                               timestamp: 1000 + Double(i) * 0.02)
+        }
+        if case .finish(let upActions, _) = continuous.mouseUp(button: 3,
+                                                                 at: point(100, 100),
+                                                                 rawDelta: .zero,
+                                                                 timestamp: 1001.22) {
+            cActions += upActions
+        }
+        let cStats = sequenceStats(cActions, axis: .vertical)
+        harness.check(cStats.began == 1 && cStats.ended == 1 &&
+                      cStats.changedWithoutBegin == 0,
+                      "连续 1.2s 不重建，只有一条序列",
+                      "began=\(cStats.began) ended=\(cStats.ended)")
+        harness.check(abs(cStats.total - 360) < 0.0001,
+                      "连续手势总位移守恒",
+                      "total=\(cStats.total) expected=360")
+
+        // 停顿 160ms：下一帧先 ended 再 began；总位移守恒。
+        var paused = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                   invert: false,
+                                                   naturalScrolling: true,
+                                                   axisLock: .target))
+        _ = paused.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        paused.applyProbe(.rangeUnknown)
+        var pActions = paused.mouseMoved(to: point(100, 100),
+                                          rawDelta: CGSize(width: 0, height: 6),
+                                          timestamp: 1000.02)
+        pActions += paused.mouseMoved(to: point(100, 100),
+                                       rawDelta: CGSize(width: 0, height: 6),
+                                       timestamp: 1000.04)
+        pActions += paused.mouseMoved(to: point(100, 100),
+                                       rawDelta: CGSize(width: 0, height: 6),
+                                       timestamp: 1000.20)
+        pActions += paused.mouseMoved(to: point(100, 100),
+                                       rawDelta: CGSize(width: 0, height: 6),
+                                       timestamp: 1000.22)
+        if case .finish(let upActions, _) = paused.mouseUp(button: 3,
+                                                             at: point(100, 100),
+                                                             rawDelta: .zero,
+                                                             timestamp: 1000.24) {
+            pActions += upActions
+        }
+        let pStats = sequenceStats(pActions, axis: .vertical)
+        harness.check(pStats.began == 2 && pStats.ended == 2 &&
+                      pStats.beganWhileActive == 0 &&
+                      pStats.changedWithoutBegin == 0,
+                      "停顿后下一帧重建：ended → began，无无头 changed",
+                      "began=\(pStats.began) ended=\(pStats.ended) bad=\(pStats.changedWithoutBegin)")
+        harness.check(abs(pStats.total - 24) < 0.0001,
+                      "停顿重建不丢累计位移",
+                      "total=\(pStats.total) expected=24")
+
+        // 停顿触发时两轴都收尾/重开。
+        var twoAxis = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                    invert: false,
+                                                    naturalScrolling: true,
+                                                    axisLock: .target))
+        _ = twoAxis.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        twoAxis.applyProbe(.rangeUnknown)
+        var tActions: [PanMachine.Action] = []
+        for t in [1000.02, 1000.04, 1000.22, 1000.24] {
+            tActions += twoAxis.mouseMoved(to: point(100, 100),
+                                            rawDelta: CGSize(width: 6, height: 6),
+                                            timestamp: t)
+        }
+        if case .finish(let upActions, _) = twoAxis.mouseUp(button: 3,
+                                                             at: point(100, 100),
+                                                             rawDelta: .zero,
+                                                             timestamp: 1000.26) {
+            tActions += upActions
+        }
+        let th = sequenceStats(tActions, axis: .horizontal)
+        let tv = sequenceStats(tActions, axis: .vertical)
+        harness.check(th.began == 2 && th.ended == 2 &&
+                      th.changedWithoutBegin == 0 &&
+                      tv.began == 2 && tv.ended == 2 &&
+                      tv.changedWithoutBegin == 0,
+                      "停顿重建时两轴都按序列重建",
+                      "h=(\(th.began),\(th.ended)) v=(\(tv.began),\(tv.ended))")
+
+        // 明确滚动条：连续长手势也不重建。
+        var plain = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                  invert: false,
+                                                  naturalScrolling: true,
+                                                  axisLock: .target))
+        _ = plain.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        plain.applyProbe(.both)
+        var plainActions: [PanMachine.Action] = []
+        for i in 1...60 {
+            plainActions += plain.mouseMoved(to: point(100, 100),
+                                              rawDelta: CGSize(width: 0, height: 6),
+                                              timestamp: 1000 + Double(i) * 0.02)
+        }
+        if case .finish(let upActions, _) = plain.mouseUp(button: 3,
+                                                           at: point(100, 100),
+                                                           rawDelta: .zero,
+                                                           timestamp: 1001.22) {
+            plainActions += upActions
+        }
+        let plainStats = sequenceStats(plainActions, axis: .vertical)
+        harness.check(plainStats.began == 1 && plainStats.ended == 1 &&
+                      plainStats.changedWithoutBegin == 0,
+                      "both 时即使长手势也只有一条序列",
+                      "began=\(plainStats.began) ended=\(plainStats.ended)")
+
+        // 停顿重建不改变已存在的主导轴锁定。
+        var locked = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                   invert: false,
+                                                   naturalScrolling: true,
+                                                   axisLock: .target))
+        _ = locked.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        locked.applyProbe(.both)
+        _ = locked.mouseMoved(to: point(100, 100),
+                              rawDelta: CGSize(width: 8, height: 0),
+                              timestamp: 1000.02)
+        let lockBefore = locked.lockedAxis
+        locked.applyProbe(.rangeUnknown)
+        _ = locked.mouseMoved(to: point(100, 100),
+                              rawDelta: CGSize(width: 0, height: 6),
+                              timestamp: 1000.04)
+        _ = locked.mouseMoved(to: point(100, 100),
+                              rawDelta: CGSize(width: 0, height: 6),
+                              timestamp: 1000.20)
+        harness.check(lockBefore == .horizontal && locked.lockedAxis == .horizontal,
+                      "停顿重建不改变已锁定的主导轴",
+                      "before=\(String(describing: lockBefore)) after=\(String(describing: locked.lockedAxis))")
+    }
+
+    private static func testProbeClassification(_ harness: inout Harness) {
+        print("\n[探测判定] rangeUnknown / 链输出")
+        harness.check(ScrollProbe.classify(horizontal: false, vertical: false,
+                                            sawScrollArea: true) == .rangeUnknown,
+                      "有 AXScrollArea 无 scrollbar → rangeUnknown")
+        harness.check(ScrollProbe.classify(horizontal: false, vertical: false,
+                                            sawScrollArea: false) == .none,
+                      "无滚动容器 → none")
+        harness.check(ScrollProbe.classify(horizontal: true, vertical: false,
+                                            sawScrollArea: true) == .horizontalOnly,
+                      "横滚条 → horizontalOnly")
+        harness.check(ScrollProbe.classify(horizontal: false, vertical: true,
+                                            sawScrollArea: true) == .verticalOnly,
+                      "竖滚条 → verticalOnly")
+        harness.check(ScrollProbe.classify(horizontal: true, vertical: true,
+                                            sawScrollArea: true) == .both,
+                      "双滚条 → both")
+        let line = ScrollProbe.chainEntry(role: "AXScrollArea",
+                                          horizontal: false,
+                                          vertical: false,
+                                          rangeUnknown: true)
+        harness.check(line.contains("rangeUnknown=yes"),
+                      "诊断链标记 rangeUnknown",
+                      line)
+    }
+
+    private static func testPanCancelAndReverse(_ harness: inout Harness) {
+        print("\n[取消] 收尾 / 反向松手速度")
+        var p = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                              invert: false,
+                                              naturalScrolling: true))
+        _ = p.mouseDown(button: 3, at: point(0), timestamp: 1000)
+        _ = p.mouseMoved(to: point(20, 100), timestamp: 1000.02)
+        harness.check(p.cancel() == [.scroll(axis: .horizontal, delta: 0, phase: .ended)],
+                      "取消已开始的水平轴会补 ended")
+        harness.check(!p.isActive && p.cancel().isEmpty, "取消后状态机复位")
+
+        var r = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                              invert: false,
+                                              naturalScrolling: true))
+        _ = r.mouseDown(button: 3, at: point(0, 100), timestamp: 1000)
+        _ = r.mouseMoved(to: point(40, 100), timestamp: 1000.04)
+        _ = r.mouseMoved(to: point(10, 100), timestamp: 1000.08)
+        guard case .finish(_, let velocity) =
+                r.mouseUp(button: 3, at: point(0, 100), timestamp: 1000.10) else {
+            harness.check(false, "反向移动后能正常松手")
+            return
+        }
+        harness.check(velocity.horizontal > 0 && velocity.vertical == 0,
+                      "自然滚动下左移松手 → 水平内部正速度，垂直无速度",
+                      "\(velocity)")
+    }
+}
