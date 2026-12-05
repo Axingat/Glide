@@ -5,7 +5,7 @@ final class AsyncLog {
     let flushInterval: TimeInterval
     let maxBytes: Int
     let fileURL: URL
-    private let queue = DispatchQueue(label: "local.wheel-inertia.async-log")
+    private let queue = DispatchQueue(label: "local.glide.async-log")
     private var storage: [String?]
     private var writeIndex = 0
     private var count = 0
@@ -20,7 +20,7 @@ final class AsyncLog {
          capacity: Int = 4096,
          flushInterval: TimeInterval = 0.25,
          maxBytes: Int = 5 * 1024 * 1024,
-         fileURL: URL = URL(fileURLWithPath: "/tmp/wheel-inertia-debug-pan.log")) {
+         fileURL: URL = URL(fileURLWithPath: "/tmp/glide-debug-pan.log")) {
         self.enabled = enabled
         self.capacity = max(1, capacity)
         self.flushInterval = flushInterval

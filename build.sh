@@ -1,15 +1,15 @@
 #!/bin/bash
 #
-# 构建 Wheel Inertia.app（arm64 / macOS 13+，ad-hoc 签名）
+# 构建 Glide.app（arm64 / macOS 13+，ad-hoc 签名）
 # 同时构建自检/CLI 测试二进制；CLI 不进入 .app 产物。
 #
 set -euo pipefail
 cd "$(dirname "$0")"
 
-APP_NAME="Wheel Inertia"
+APP_NAME="Glide"
 APP="${APP_NAME}.app"
-BIN="${APP}/Contents/MacOS/WheelInertia"
-TEST_BIN=".build/WheelInertiaSelfTest"
+BIN="${APP}/Contents/MacOS/Glide"
+TEST_BIN=".build/GlideSelfTest"
 
 echo "==> 清理旧产物"
 rm -rf "${APP}" .build
@@ -39,6 +39,11 @@ for token in --self-test --probe --debug-buttons --pan-harness SelfTest ProbeCLI
   fi
 done
 echo "生产产物 CLI 符号：0"
+if strings -a "${BIN}" | grep -Fq 'Wheel Inertia'; then
+  echo "ERROR: 生产产物仍含旧产品名 Wheel Inertia" >&2
+  exit 1
+fi
+echo "生产产物旧名 Wheel Inertia：0"
 
 echo "==> 编译测试/CLI 二进制（全部 Sources，排除 App/main.swift）"
 TEST_SOURCES=$(find Sources -name '*.swift' ! -path 'Sources/App/main.swift' | sort)

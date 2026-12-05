@@ -37,7 +37,7 @@ enum ScrollProbe {
         let error: String?
     }
 
-    private static let queue = DispatchQueue(label: "local.wheel-inertia.ax-probe",
+    private static let queue = DispatchQueue(label: "local.glide.ax-probe",
                                              qos: .userInitiated)
     private static let cacheLock = NSLock()
     private static var cache = ProbeCache(ttl: 45)

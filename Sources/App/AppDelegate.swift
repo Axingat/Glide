@@ -88,7 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var gridSelectedAxis: ScrollAxis?
     private var lastMomentumHorizontal = 0.0
     private var lastMomentumVertical = 0.0
-    private let prewarmQueue = DispatchQueue(label: "local.wheel-inertia.prewarm",
+    private let prewarmQueue = DispatchQueue(label: "local.glide.prewarm",
                                              qos: .utility)
     private var prewarmPolicy = PrewarmPolicy()
     private var lastHoverEnqueueTime: CFAbsoluteTime = 0
@@ -413,7 +413,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         target.addItem(restore)
 
         target.addItem(.separator())
-        let quit = NSMenuItem(title: "退出 Wheel Inertia",
+        let quit = NSMenuItem(title: "退出 Glide",
                               action: #selector(quit),
                               keyEquivalent: "q")
         quit.target = self
@@ -442,16 +442,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let tooltip: String
         if !trusted {
-            tooltip = "Wheel Inertia — 需要辅助功能权限"
+            tooltip = "Glide — 需要辅助功能权限"
         } else if !enabled {
-            tooltip = "Wheel Inertia — 已停用"
+            tooltip = "Glide — 已停用"
         } else if tap == nil {
-            tooltip = "Wheel Inertia — 事件监听未启动"
+            tooltip = "Glide — 事件监听未启动"
         } else {
-            tooltip = "Wheel Inertia — 侧键平移已启用"
+            tooltip = "Glide — 侧键平移已启用"
         }
         menuBar?.toolTip = captureWindowController.isOpen
-            ? "Wheel Inertia — 请按下任意鼠标键或键盘键…"
+            ? "Glide — 请按下任意鼠标键或键盘键…"
             : tooltip
     }
 
@@ -779,7 +779,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let tap {
             CGEvent.tapEnable(tap: tap, enable: true)
         }
-        NSLog("Wheel Inertia: tap disabled type=%@ -> re-enabled synchronously",
+        NSLog("Glide: tap disabled type=%@ -> re-enabled synchronously",
               type.map { String($0.rawValue) } ?? "-")
         // 禁用期间可能漏掉 up 事件，重启用后立即收尾，避免状态卡住。
         closeCaptureWindow()

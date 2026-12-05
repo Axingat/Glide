@@ -5,15 +5,15 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh_CN</string>
 	<key>CFBundleExecutable</key>
-	<string>WheelInertia</string>
+	<string>Glide</string>
 	<key>CFBundleIdentifier</key>
-	<string>local.wheel-inertia</string>
+	<string>local.glide</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>Wheel Inertia</string>
+	<string>Glide</string>
 	<key>CFBundleDisplayName</key>
-	<string>Wheel Inertia</string>
+	<string>Glide</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

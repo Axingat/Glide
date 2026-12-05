@@ -1,4 +1,4 @@
-# Wheel Inertia（侧键 2D 平移）
+# Glide（侧键 2D 平移）
 
 按住一个**可配置的鼠标键或键盘键** + 上下/左右移动，模拟 Mac 触控板的双轴滚动；松手后两轴各自带指数惯性。短按不动会重放原始输入。
 
@@ -12,17 +12,17 @@
 
 ```sh
 ./build.sh
-open "Wheel Inertia.app"
+open "Glide.app"
 ```
 
-产物：`Wheel Inertia.app`（ad-hoc 签名）+ `.build/WheelInertiaSelfTest`。
+产物：`Glide.app`（ad-hoc 签名）+ `.build/GlideSelfTest`。
 `Tools/` 只编译进测试二进制，发布 `.app` 不含 CLI/harness 符号。
 
 ```sh
 plutil -lint Info.plist
-codesign -dv "Wheel Inertia.app"
-./.build/WheelInertiaSelfTest --self-test
-./.build/WheelInertiaSelfTest --pan-harness
+codesign -dv "Glide.app"
+./.build/GlideSelfTest --self-test
+./.build/GlideSelfTest --pan-harness
 ```
 
 `--self-test` 只跑纯逻辑（平移状态机、目标策略矩阵、主导轴锁定、两轴惯性、触发键捕获/复制粘贴、日志、appKey 缓存、Settings 迁移、滚轮零处理），不创建窗口，不需要辅助功能权限。`--pan-harness` 用透明测试窗口里的 `NSScrollView`，把 `PanMachine` 产生的真实水平/垂直事件直接投进去，对「不在末端 / 已到 maxX」做对比，并把光标 warp 到屏幕右缘构造 location 固定、raw delta 非零的拖动；还对比“自由 vs horizontalOnly”的水平带抖动 y 漂移；同样不需要辅助功能权限。
@@ -59,7 +59,7 @@ Sources/Tools/    CLI / PanHarness / SelfTest（不进入 .app）
       鼠标前进键
       自定义…
 ────────
-  恢复默认 / 退出 Wheel Inertia
+  恢复默认 / 退出 Glide
 ```
 
 - 「滚动速度」同时缩放拖动位移与松手动量；档位 1.0× / 0.7× / 1.5×，旧值吸附到最近档（2.0→1.5，0.5→0.7）。
@@ -67,7 +67,7 @@ Sources/Tools/    CLI / PanHarness / SelfTest（不进入 .app）
 - 「触发键」前四项固定为鼠标右键/中键/后退/前进；「自定义…」打开捕获窗口，支持鼠标 0..31 与键盘 keyCode+修饰键（含纯修饰键）。
 - 「复制粘贴」默认开：长按左键复制、单击中键粘贴；触发键设为中键时自动禁用中键粘贴并在菜单提示冲突。
 - 手感参数写死：`rate=0.998/ms`、停止阈值 `0.005pt/ms`、动量封顶 `8000pt/s`、拖动每轴每 tick 10pt，不再暴露菜单。
-- 设置保存在 `UserDefaults`（bundle id `local.wheel-inertia`）。启动时一次性清理旧键 `speedMultiplier/decay/stopThreshold/backButtonNumber/panReverse/maxVelocity`。
+- 设置保存在 `UserDefaults` 域 `local.glide`。首次启动若新域无配置，会从旧域 `local.wheel-inertia` 只读迁移一次并置 `migratedFromWheelInertia=true`；旧域保留，不删除。
 
 ## 触发键
 
@@ -133,12 +133,12 @@ Sources/Tools/    CLI / PanHarness / SelfTest（不进入 .app）
 
 ### 日志（默认关闭）
 
-只有 `--debug-pan` 才开启；默认 `DebugPan.log` 先判开关，不构造字符串、不写盘。开启后内存环形缓冲 4096 行，专用串行队列每 250ms 批量写 `/tmp/wheel-inertia-debug-pan.log`，文件上限 5MB，超出截断。
+只有 `--debug-pan` 才开启；默认 `DebugPan.log` 先判开关，不构造字符串、不写盘。开启后内存环形缓冲 4096 行，专用串行队列每 250ms 批量写 `/tmp/glide-debug-pan.log`，文件上限 5MB，超出截断。
 
 ```sh
-pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'
-open "Wheel Inertia.app" --args --debug-pan
-tail -f /tmp/wheel-inertia-debug-pan.log
+pkill -f 'Glide.app/Contents/MacOS/Glide'
+open "Glide.app" --args --debug-pan
+tail -f /tmp/glide-debug-pan.log
 ```
 
 - 首行打印 `ax=` / `post=` / `natural=` / `axisLock=` / `speed=` / 触发键；确认 `ax=true` 且 `post=true`（ad-hoc 重建后授权可能失效）。
@@ -148,8 +148,8 @@ tail -f /tmp/wheel-inertia-debug-pan.log
 ### `--probe`（AX 目标探测）
 
 ```sh
-./.build/WheelInertiaSelfTest --probe
-./.build/WheelInertiaSelfTest --probe --at 600,400
+./.build/GlideSelfTest --probe
+./.build/GlideSelfTest --probe --at 600,400
 ```
 
 输出光标下元素链、`kAXHorizontalScrollBarAttribute` / `kAXVerticalScrollBarAttribute`、`AXScrollBar` 的 orientation、最终 `horizontalOnly / verticalOnly / both / none / rangeUnknown`、耗时和缓存命中。没有 scrollbar 但有 `AXScrollArea` 时记为 `rangeUnknown`，链上会标 `rangeUnknown=yes`。需要辅助功能授权；探测在后台队列，主事件 tap 不等待 AX。诊断日志会打印缓存/默认判定耗时、首个 action 耗时和 probe 完成耗时。
@@ -157,7 +157,7 @@ tail -f /tmp/wheel-inertia-debug-pan.log
 ### `--pan-harness`
 
 ```sh
-./.build/WheelInertiaSelfTest --pan-harness
+./.build/GlideSelfTest --pan-harness
 ```
 
 输出 `NSScrollView` 的 `contentView.bounds.origin.x`：不在末端时右/左拖都移动；滚到 `maxX`（3700）后继续往右，`origin.x` 会越界（橡皮筋），往左则离开末端。每个用例使用独立的透明窗口，不读辅助功能权限。
@@ -207,7 +207,7 @@ tail -f /tmp/wheel-inertia-debug-pan.log
 - **合成无相位 continuous 事件并非所有 App 都认**：Electron/游戏/远程桌面/部分 Java 应用可能表现异常；这是目标 App 的事件处理差异。
 - **短按判定靠 3 点 / 250 ms**：手抖超过 3 点会被当成平移，长按超过 250 ms 则不会再触发点击重放。
 - **自然滚动是全局设置**：切换后下一次按住平移按键生效，不需要重启 App。
-- **ad-hoc 签名 + TCC**：每次重新构建 `Wheel Inertia.app` 的代码签名都会变，辅助功能授权可能失效；到系统设置里删掉旧条目再重新添加。
+- **ad-hoc 签名 + TCC**：每次重新构建 `Glide.app` 的代码签名都会变，辅助功能授权可能失效；到系统设置里删掉旧条目再重新添加。
 - **安全输入 / 全屏独占应用**：事件 tap 可能收不到事件；此时不会拦截也不会合成。
 - **触发键范围**：鼠标 0–31、键盘任意 keyCode；纯修饰键也可绑定。
 - **键盘触发会吞掉绑定键**：短按会重放，长按+移动期间自动重复被丢弃。

@@ -11,7 +11,7 @@ enum DebugPan {
         guard enabled else { return }
         setbuf(stdout, nil)
         shared.start()
-        log("=== Wheel Inertia pan log ===")
+        log("=== Glide pan log ===")
         log("pid=\(getpid()) ax=\(AXIsProcessTrusted()) post=\(CGPreflightPostEventAccess()) natural=\(SystemSettings.isNaturalScrolling())")
     }
 

@@ -25,7 +25,7 @@ final class CaptureWindowController: NSObject, NSWindowDelegate {
                               styleMask: [.titled, .closable],
                               backing: .buffered,
                               defer: false)
-        window.title = "自定义触发键"
+        window.title = "Glide — 自定义触发键"
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()

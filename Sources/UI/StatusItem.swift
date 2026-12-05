@@ -7,14 +7,14 @@ final class StatusItemController {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = item.button {
             if let image = NSImage(systemSymbolName: "computermouse.fill",
-                                   accessibilityDescription: "Wheel Inertia") {
+                                   accessibilityDescription: "Glide") {
                 image.isTemplate = true
                 button.image = image
                 button.imagePosition = .imageOnly
             } else {
                 button.title = "WI"
             }
-            button.toolTip = "Wheel Inertia"
+            button.toolTip = "Glide"
         }
     }
 

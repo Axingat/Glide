@@ -6,7 +6,7 @@ import QuartzCore
 // MARK: - AX 探测 CLI
 
 enum ProbeCLI {
-    private static let logPath = "/tmp/wheel-inertia-probe.log"
+    private static let logPath = "/tmp/glide-probe.log"
     private static func emit(_ line: String) {
         print(line)
         if let data = (line + "\n").data(using: .utf8) {
@@ -38,7 +38,7 @@ enum ProbeCLI {
             point = CGEvent(source: nil)?.location ?? .zero
         }
 
-        emit(String(format: "Wheel Inertia --probe at (%.1f, %.1f); AX=%d",
+        emit(String(format: "Glide --probe at (%.1f, %.1f); AX=%d",
                     point.x, point.y, AXIsProcessTrusted() ? 1 : 0))
         guard AXIsProcessTrusted() else {
             _ = AXIsProcessTrustedWithOptions(
@@ -70,7 +70,7 @@ enum DebugButtons {
     static func run() -> Never {
         setbuf(stdout, nil)
         let trusted = AXIsProcessTrusted()
-        let line = "Wheel Inertia --debug-buttons；辅助功能：\(trusted ? "已授权" : "未授权")"
+        let line = "Glide --debug-buttons；辅助功能：\(trusted ? "已授权" : "未授权")"
         print(line)
         NSLog("[buttons] %@", line)
 

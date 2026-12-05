@@ -69,7 +69,7 @@ enum SelfTest {
 
     static func run() -> Bool {
         var harness = Harness()
-        print("Wheel Inertia self-test")
+        print("Glide self-test")
 
         testWheelBypass(&harness)
         testFrameRateInvariance(&harness)
@@ -82,6 +82,7 @@ enum SelfTest {
         testCustomTriggerWindow(&harness)
         testCopyPaste(&harness)
         testAsyncLog(&harness)
+        testSettingsDomainMigration(&harness)
         testAppKeyCache(&harness)
         testLeftClickThenTriggerDrag(&harness)
         testPanTriggerButtons(&harness)
@@ -459,6 +460,81 @@ enum SelfTest {
         harness.check(cap.truncations > 0 && capSize <= 120,
                       "文件超上限截断，最终 ≤ 120B",
                       "truncations=\(cap.truncations) size=\(capSize)")
+    }
+
+    private static func testSettingsDomainMigration(_ harness: inout Harness) {
+        print("\n[设置域] local.wheel-inertia → local.glide 只迁一次")
+        let tag = UUID().uuidString
+        guard let old = UserDefaults(suiteName: "local.wheel-inertia.selftest.\(tag)"),
+              let new = UserDefaults(suiteName: "local.glide.selftest.\(tag)") else {
+            harness.check(false, "能创建新旧测试域")
+            return
+        }
+        old.set(false, forKey: "enabled")
+        old.set(1.5, forKey: "panSensitivity")
+        old.set(3, forKey: "panButtonNumber")
+        old.set("mouse", forKey: "triggerKind")
+        old.set(1, forKey: "settingsVersion")
+        old.set(false, forKey: "copyPasteEnabled")
+
+        let store = SettingsStore(defaults: new, migrationSource: old)
+        let first = store.load()
+        harness.check(!first.enabled &&
+                      first.panSensitivity == 1.5 &&
+                      first.triggerButtonNumber == 3 &&
+                      !first.copyPasteEnabled,
+                      "旧域有值 → 新域读到同样值")
+        harness.check(old.object(forKey: "enabled") != nil &&
+                      old.double(forKey: "panSensitivity") == 1.5 &&
+                      old.integer(forKey: "panButtonNumber") == 3,
+                      "旧域保留，不删除")
+        harness.check(new.bool(forKey: SettingsStore.migrationMarkerKey),
+                      "迁移后置 migratedFromWheelInertia=true")
+
+        old.set(true, forKey: "enabled")
+        old.set(0.7, forKey: "panSensitivity")
+        let second = store.load()
+        harness.check(!second.enabled && second.panSensitivity == 1.5,
+                      "重复启动不重复迁移")
+
+        guard let newExisting = UserDefaults(suiteName: "local.glide.selftest.existing.\(tag)") else {
+            harness.check(false, "能创建已有新域")
+            return
+        }
+        var preset = Settings()
+        preset.enabled = true
+        preset.panSensitivity = 0.7
+        preset.triggerButtonNumber = 4
+        SettingsStore(defaults: newExisting).save(preset)
+        let existingStore = SettingsStore(defaults: newExisting, migrationSource: old)
+        let existing = existingStore.load()
+        harness.check(existing.enabled && existing.panSensitivity == 0.7 &&
+                      existing.triggerButtonNumber == 4,
+                      "新域已有配置 → 不覆盖")
+        harness.check(old.bool(forKey: "enabled") && old.double(forKey: "panSensitivity") == 0.7,
+                      "跳过迁移时旧域仍原样保留")
+
+        guard let oldJSON = UserDefaults(suiteName: "local.wheel-inertia.selftest.json.\(tag)"),
+              let newJSON = UserDefaults(suiteName: "local.glide.selftest.json.\(tag)") else {
+            harness.check(false, "能创建 JSON 迁移测试域")
+            return
+        }
+        var jsonSettings = Settings()
+        jsonSettings.enabled = false
+        jsonSettings.panSensitivity = 1.5
+        jsonSettings.triggerButtonNumber = 2
+        SettingsStore(defaults: oldJSON).save(jsonSettings)
+        let jsonLoaded = SettingsStore(defaults: newJSON, migrationSource: oldJSON).load()
+        harness.check(jsonLoaded == jsonSettings,
+                      "旧域 settings.v1 JSON → 新域整体迁移")
+
+        for suite in ["local.wheel-inertia.selftest.\(tag)",
+                      "local.glide.selftest.\(tag)",
+                      "local.glide.selftest.existing.\(tag)",
+                      "local.wheel-inertia.selftest.json.\(tag)",
+                      "local.glide.selftest.json.\(tag)"] {
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+        }
     }
 
     private static func testAppKeyCache(_ harness: inout Harness) {
@@ -1623,7 +1699,7 @@ enum SelfTest {
                       titles[3] == "复制粘贴" &&
                       titles[4] == "触发键：鼠标右键" &&
                       titles[5] == "恢复默认" &&
-                      titles[6] == "退出 Wheel Inertia",
+                      titles[6] == "退出 Glide",
                       "顶层顺序：启用 / 授权 / 滚动速度 / 复制粘贴 / 触发键",
                       titles.joined(separator: " / "))
         harness.check(!titles.contains("平移设置") &&
@@ -1709,7 +1785,7 @@ enum SelfTest {
                       "授权 false→true：tap 重建 + 菜单刷新 + 授权项隐藏",
                       "tap=\(tapCalls) menu=\(delegate.menuRefreshCountForTesting - menuBefore)")
 
-        let suite = "local.wheel-inertia.selftest.\(UUID().uuidString)"
+        let suite = "local.glide.selftest.\(UUID().uuidString)"
         guard let d = UserDefaults(suiteName: suite) else {
             harness.check(false, "能创建测试 UserDefaults")
             return

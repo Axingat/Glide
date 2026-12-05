@@ -215,7 +215,7 @@ enum PanHarness {
     static func runCLI() -> Bool {
         let application = NSApplication.shared
         application.setActivationPolicy(.accessory)
-        print("== Wheel Inertia pan harness ==")
+        print("== Glide pan harness ==")
         print(String(format: "NSScrollView clip=%.0f content=%.0f maxX=%.0f; event=continuous + axis2",
                      clipWidth, contentWidth, maxX))
 

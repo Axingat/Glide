@@ -60,13 +60,27 @@ struct Settings: Codable, Equatable {
 
 final class SettingsStore {
     static let storageKey = "settings.v1"
-    let defaults: UserDefaults
+    static let newDomain = "local.glide"
+    static let legacyDomain = "local.wheel-inertia"
+    static let migrationMarkerKey = "migratedFromWheelInertia"
 
-    init(defaults: UserDefaults = .standard) {
+    let defaults: UserDefaults
+    private let migrationSource: UserDefaults?
+
+    /// 生产入口：新域 local.glide，旧域只读迁移。
+    convenience init() {
+        let new = UserDefaults(suiteName: Self.newDomain) ?? .standard
+        let old = UserDefaults(suiteName: Self.legacyDomain)
+        self.init(defaults: new, migrationSource: old)
+    }
+
+    init(defaults: UserDefaults, migrationSource: UserDefaults? = nil) {
         self.defaults = defaults
+        self.migrationSource = migrationSource
     }
 
     func load() -> Settings {
+        migrateLegacyDomainIfNeeded()
         if let data = defaults.data(forKey: Self.storageKey),
            let decoded = try? JSONDecoder().decode(Settings.self, from: data) {
             return decoded.sanitized()
@@ -82,6 +96,31 @@ final class SettingsStore {
     func save(_ settings: Settings) {
         guard let data = try? JSONEncoder().encode(settings) else { return }
         defaults.set(data, forKey: Self.storageKey)
+    }
+
+    /// 仅首次：新域无配置且旧域有配置时搬一次；旧域只读，不删除。
+    private func migrateLegacyDomainIfNeeded() {
+        guard let old = migrationSource else { return }
+        if defaults.bool(forKey: Self.migrationMarkerKey) { return }
+        if hasConfiguration(defaults) { return }
+        guard hasConfiguration(old) else { return }
+
+        if let data = old.data(forKey: Self.storageKey) {
+            defaults.set(data, forKey: Self.storageKey)
+        } else {
+            for key in Settings.migratedKeys {
+                if let value = old.object(forKey: key) {
+                    defaults.set(value, forKey: key)
+                }
+            }
+        }
+        defaults.set(true, forKey: Self.migrationMarkerKey)
+    }
+
+    private func hasConfiguration(_ defaults: UserDefaults) -> Bool {
+        if defaults.object(forKey: Self.storageKey) != nil { return true }
+        if defaults.bool(forKey: Self.migrationMarkerKey) { return true }
+        return Settings.migratedKeys.contains { defaults.object(forKey: $0) != nil }
     }
 }
 
