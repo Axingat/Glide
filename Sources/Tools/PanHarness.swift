@@ -14,11 +14,10 @@ enum PanHarness {
         let before: CGFloat
         let endX: CGFloat
         let actionDelta: Double
-        let actionPhase: GesturePhase
+        let actionPhase: ActionPhase
         let fieldAxis1: Int64
         let fieldAxis2: Int64
         let isContinuous: Int64
-        let scrollPhase: Int64
     }
 
     private static func makeScrollView() -> (NSWindow, NSScrollView) {
@@ -84,8 +83,7 @@ enum PanHarness {
             actionPhase: phase,
             fieldAxis1: cg.getIntegerValueField(.scrollWheelEventPointDeltaAxis1),
             fieldAxis2: cg.getIntegerValueField(.scrollWheelEventPointDeltaAxis2),
-            isContinuous: cg.getIntegerValueField(.scrollWheelEventIsContinuous),
-            scrollPhase: cg.getIntegerValueField(.scrollWheelEventScrollPhase)
+            isContinuous: cg.getIntegerValueField(.scrollWheelEventIsContinuous)
         )
     }
 
@@ -218,7 +216,7 @@ enum PanHarness {
         let application = NSApplication.shared
         application.setActivationPolicy(.accessory)
         print("== Wheel Inertia pan harness ==")
-        print(String(format: "NSScrollView clip=%.0f content=%.0f maxX=%.0f; event=continuous axis2 + scrollPhase",
+        print(String(format: "NSScrollView clip=%.0f content=%.0f maxX=%.0f; event=continuous + axis2",
                      clipWidth, contentWidth, maxX))
 
         let cases: [(String, CGFloat, Bool, CGFloat)] = [
@@ -238,11 +236,10 @@ enum PanHarness {
                 return false
             }
             results.append(result)
-            print(String(format: "  %-22@ start=%.1f before=%.1f end=%.1f  actionΔ=%+.1f phase=%d  axis1=%lld axis2=%lld continuous=%lld scrollPhase=%lld",
+            print(String(format: "  %-22@ start=%.1f before=%.1f end=%.1f  actionΔ=%+.1f phase=%@  axis1=%lld axis2=%lld continuous=%lld",
                          name as NSString, result.startX, result.before, result.endX,
-                         result.actionDelta, result.actionPhase.rawValue,
-                         result.fieldAxis1, result.fieldAxis2,
-                         result.isContinuous, result.scrollPhase))
+                         result.actionDelta, String(describing: result.actionPhase),
+                         result.fieldAxis1, result.fieldAxis2, result.isContinuous))
         }
 
         guard let midRight = results.first(where: { $0.name == "mid-right natural=0" }),
@@ -268,12 +265,10 @@ enum PanHarness {
              String(format: "%.1f → %.1f，越界 %+.1f", maxX, natural1Left.endX, natural1Left.endX - maxX)),
             ("natural=1：右拖在 maxX 离开末端", natural1Right.endX < maxX,
              String(format: "%.1f → %.1f", maxX, natural1Right.endX)),
-            ("发出的水平事件带连续/零相位/pointDeltaAxis2", maxRight.isContinuous == 1 &&
-             maxRight.scrollPhase == 0 &&
+            ("发出的水平事件带连续 + pointDeltaAxis2", maxRight.isContinuous == 1 &&
              maxRight.fieldAxis2 < 0,
-             String(format: "continuous=%lld scrollPhase=%lld axis2=%lld",
-                    maxRight.isContinuous, maxRight.scrollPhase,
-                    maxRight.fieldAxis2)),
+             String(format: "continuous=%lld axis2=%lld",
+                    maxRight.isContinuous, maxRight.fieldAxis2)),
             ("自然=0 右拖的 axis2 为负（向右滚）", maxRight.fieldAxis2 < 0,
              "axis2=\(maxRight.fieldAxis2)"),
             ("自然=0 左拖的 axis2 为正（向左滚）", maxLeft.fieldAxis2 > 0,

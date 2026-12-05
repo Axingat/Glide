@@ -6,11 +6,11 @@ enum ScrollAxis: Equatable {
     case horizontal
 }
 
-/// 手指/按住拖动阶段的 scroll phase。值与 CGScrollPhase 一致。
-enum GesturePhase: Int64 {
-    case began = 1
-    case changed = 2
-    case ended = 4
+/// PanMachine 内部动作序列；不映射、也不发送 CG 的 scroll/momentum phase。
+enum ActionPhase: Equatable {
+    case began
+    case changed
+    case ended
 }
 
 /// 系统级设置读取。

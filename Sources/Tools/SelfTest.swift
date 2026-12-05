@@ -721,7 +721,7 @@ enum SelfTest {
     }
 
     private static func axisAction(_ actions: [PanMachine.Action],
-                                   axis: ScrollAxis) -> (delta: Double, phase: GesturePhase)? {
+                                   axis: ScrollAxis) -> (delta: Double, phase: ActionPhase)? {
         for action in actions {
             if case .scroll(let a, let delta, let phase) = action, a == axis {
                 return (delta, phase)
@@ -731,7 +731,7 @@ enum SelfTest {
     }
 
     private static func axisPhases(_ actions: [PanMachine.Action],
-                                   axis: ScrollAxis) -> [GesturePhase] {
+                                   axis: ScrollAxis) -> [ActionPhase] {
         actions.compactMap { action in
             if case .scroll(let a, _, let phase) = action, a == axis { return phase }
             return nil
@@ -1342,7 +1342,7 @@ enum SelfTest {
         var changedWithoutBegin = 0
         var beganWhileActive = 0
         var total = 0.0
-        var lastPhase: GesturePhase?
+        var lastPhase: ActionPhase?
     }
 
     private static func sequenceStats(_ actions: [PanMachine.Action],

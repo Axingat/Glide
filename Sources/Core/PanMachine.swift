@@ -1,7 +1,7 @@
 import Foundation
 struct PanMachine {
     enum Action: Equatable {
-        case scroll(axis: ScrollAxis, delta: Double, phase: GesturePhase)
+        case scroll(axis: ScrollAxis, delta: Double, phase: ActionPhase)
     }
 
     private enum MotionStyle {
@@ -616,14 +616,14 @@ struct PanMachine {
     private mutating func changedActions(for move: PanDelta) -> [Action] {
         var actions: [Action] = []
         if move.horizontal != 0 {
-            let phase: GesturePhase = hasBegunHorizontal ? .changed : .began
+            let phase: ActionPhase = hasBegunHorizontal ? .changed : .began
             hasBegunHorizontal = true
             actions.append(.scroll(axis: .horizontal,
                                    delta: move.horizontal,
                                    phase: phase))
         }
         if move.vertical != 0 {
-            let phase: GesturePhase = hasBegunVertical ? .changed : .began
+            let phase: ActionPhase = hasBegunVertical ? .changed : .began
             hasBegunVertical = true
             actions.append(.scroll(axis: .vertical,
                                    delta: move.vertical,
