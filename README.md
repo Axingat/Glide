@@ -101,6 +101,8 @@ defaults write local.wheel-inertia panButtonNumber -int 3
   - `verticalOnly`：强制只发 axis1。
   - `both` / 探测失败 / 超时：走主导轴逻辑——累计 6 pt 后锁主轴，锁定前不发；次轴一律 0；每个事件次轴 >1.5×主轴且连续 3 个事件才切换。
   - `none`（无滚动条、无限画布、自绘滚动）：自由两轴都发，不限制斜移。
+  - `rangeUnknown`（有 AXScrollArea 但 AX 没有 scrollbar/range，Orca/Electron 常见）：按自由两轴处理。
+  - `none`/`rangeUnknown` 的持续平移中，每约 250ms（同一个手势内）补一次 `ended` + 新的 `began`，让 Chromium 重新解析嵌套滚动链；不重置累计位移、方向锁定和松手惯性。明确探测到 `both/horizontalOnly/verticalOnly` 的 App 不重建，只开一条序列。
   - 探测解析完成前先按主导轴走；结果按（pid + 元素标识）缓存约 1 秒。菜单可手动选“主导轴”或“自由”绕过探测。
 
 ## 诊断：侧键平移到底发没发、Finder 收没收到
@@ -125,7 +127,7 @@ pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'; open "Wheel Inertia.ap
 "Wheel Inertia.app/Contents/MacOS/WheelInertia" --probe --at 600,400
 ```
 
-输出光标下元素链、`kAXHorizontalScrollBarAttribute` / `kAXVerticalScrollBarAttribute`、`AXScrollBar` 的 orientation、最终 `horizontalOnly / verticalOnly / both / none`、耗时和缓存命中。需要辅助功能授权；探测在后台队列，主事件 tap 不等待 AX。
+输出光标下元素链、`kAXHorizontalScrollBarAttribute` / `kAXVerticalScrollBarAttribute`、`AXScrollBar` 的 orientation、最终 `horizontalOnly / verticalOnly / both / none / rangeUnknown`、耗时和缓存命中。没有 scrollbar 但有 `AXScrollArea` 时记为 `rangeUnknown`，链上会标 `rangeUnknown=yes`。需要辅助功能授权；探测在后台队列，主事件 tap 不等待 AX。
 
 ### `--pan-harness`
 

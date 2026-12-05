@@ -221,6 +221,7 @@ enum ScrollProbeResult: String {
     case verticalOnly
     case both
     case none
+    case rangeUnknown
 
     var title: String {
         switch self {
@@ -228,6 +229,7 @@ enum ScrollProbeResult: String {
         case .verticalOnly: return "verticalOnly"
         case .both: return "both"
         case .none: return "none"
+        case .rangeUnknown: return "rangeUnknown"
         }
     }
 }
@@ -402,6 +404,11 @@ struct PanMachine {
     private var pendingVertical = 0.0
     private var switchVotes = 0
     private var motionStyle: MotionStyle = .dominant
+    private var rangeUnknownMode = false
+    private var lastSequenceRebuildTime: TimeInterval = 0
+    private var movementSinceRebuild = 0.0
+
+    private static let sequenceRebuildInterval: TimeInterval = 0.25
 
     private static let axisLockThreshold = 6.0
     private static let switchRatio = 1.5
@@ -439,6 +446,9 @@ struct PanMachine {
         case .target, .dominant:
             motionStyle = .dominant
         }
+        rangeUnknownMode = false
+        lastSequenceRebuildTime = timestamp
+        movementSinceRebuild = 0
         startPoint = point
         lastPoint = point
         travelPoint = point
@@ -458,28 +468,41 @@ struct PanMachine {
         maxMovement = max(maxMovement, distance(from: startPoint, to: next))
         appendSample(timestamp, next)
 
+        let move = delta(from: lastPoint, to: next)
+        movementSinceRebuild += abs(move.horizontal) + abs(move.vertical)
+        if shouldRebuildSequence(move: move, timestamp: timestamp) {
+            lastPoint = next
+            return rebuildSequence(move: move, timestamp: timestamp)
+        }
+
+        let wasActive = hasBegunAny || lockedAxis != nil
+        let result: [Action]
         if motionStyle == .free {
             if !hasBegunAny {
                 guard maxMovement >= config.clickDistanceThreshold else { return [] }
-                return beginActions(to: next)
+                result = beginActions(to: next)
+            } else {
+                lastPoint = next
+                result = changedActions(for: move)
             }
-            let move = delta(from: lastPoint, to: next)
+        } else {
             lastPoint = next
-            return changedActions(for: move)
+            switch motionStyle {
+            case .dominant:
+                result = autoMoved(move)
+            case .horizontalOnly:
+                result = forcedMoved(.horizontal, move)
+            case .verticalOnly:
+                result = forcedMoved(.vertical, move)
+            case .free:
+                result = []
+            }
         }
-
-        let move = delta(from: lastPoint, to: next)
-        lastPoint = next
-        switch motionStyle {
-        case .dominant:
-            return autoMoved(move)
-        case .horizontalOnly:
-            return forcedMoved(.horizontal, move)
-        case .verticalOnly:
-            return forcedMoved(.vertical, move)
-        case .free:
-            return []
+        if !wasActive && (hasBegunAny || lockedAxis != nil) {
+            lastSequenceRebuildTime = timestamp
+            movementSinceRebuild = 0
         }
+        return result
     }
 
     mutating func mouseUp(button: Int64,
@@ -672,12 +695,16 @@ struct PanMachine {
         guard isActive, config.axisLock == .target else { return }
         switch result {
         case .horizontalOnly:
+            rangeUnknownMode = false
             motionStyle = .horizontalOnly
         case .verticalOnly:
+            rangeUnknownMode = false
             motionStyle = .verticalOnly
         case .both:
+            rangeUnknownMode = false
             motionStyle = .dominant
-        case .none:
+        case .none, .rangeUnknown:
+            rangeUnknownMode = true
             motionStyle = .free
         }
     }
@@ -725,6 +752,70 @@ struct PanMachine {
 
         let delta = axis == .horizontal ? move.horizontal : move.vertical
         return delta == 0 ? [] : [.scroll(axis: axis, delta: delta, phase: .changed)]
+    }
+
+    private func shouldRebuildSequence(move: PanDelta,
+                                        timestamp: TimeInterval) -> Bool {
+        guard rangeUnknownMode,
+              hasBegunAny || lockedAxis != nil,
+              timestamp - lastSequenceRebuildTime >= Self.sequenceRebuildInterval,
+              movementSinceRebuild > 0.5,
+              abs(move.horizontal) + abs(move.vertical) > 0.0001 else {
+            return false
+        }
+        return true
+    }
+
+    /// 只在 rangeUnknown/none 下重建：结束当前轴序列，再用当前位移重新 began。
+    /// 不改 lockedAxis / pending / samples。
+    private mutating func rebuildSequence(move: PanDelta,
+                                           timestamp: TimeInterval) -> [Action] {
+        let activeH = hasBegunHorizontal
+        let activeV = hasBegunVertical
+        var actions: [Action] = []
+
+        if activeH {
+            hasBegunHorizontal = false
+            actions.append(.scroll(axis: .horizontal, delta: 0, phase: .ended))
+        }
+        if activeV {
+            hasBegunVertical = false
+            actions.append(.scroll(axis: .vertical, delta: 0, phase: .ended))
+        }
+
+        let startH: Bool
+        let startV: Bool
+        switch motionStyle {
+        case .free:
+            startH = activeH || abs(move.horizontal) > 0.0001
+            startV = activeV || abs(move.vertical) > 0.0001
+        case .horizontalOnly:
+            startH = true
+            startV = false
+        case .verticalOnly:
+            startH = false
+            startV = true
+        case .dominant:
+            startH = lockedAxis == .horizontal
+            startV = lockedAxis == .vertical
+        }
+
+        if startH {
+            hasBegunHorizontal = true
+            actions.append(.scroll(axis: .horizontal,
+                                   delta: move.horizontal,
+                                   phase: .began))
+        }
+        if startV {
+            hasBegunVertical = true
+            actions.append(.scroll(axis: .vertical,
+                                   delta: move.vertical,
+                                   phase: .began))
+        }
+
+        lastSequenceRebuildTime = timestamp
+        movementSinceRebuild = 0
+        return actions
     }
 
     private func lockedVelocity(_ velocity: PanVelocity) -> PanVelocity {
@@ -858,6 +949,9 @@ struct PanMachine {
         pendingVertical = 0
         switchVotes = 0
         motionStyle = .dominant
+        rangeUnknownMode = false
+        lastSequenceRebuildTime = 0
+        movementSinceRebuild = 0
         samples.removeAll(keepingCapacity: true)
     }
 }
@@ -1001,6 +1095,25 @@ enum ScrollProbe {
     private static let cacheLifetime: TimeInterval = 1.0
     private static let timeout: TimeInterval = 0.08
 
+    /// 纯判定：AX 没有滚动条/range 但有滚动区域时是 rangeUnknown（Orca/Electron 常见）。
+    static func classify(horizontal: Bool,
+                         vertical: Bool,
+                         sawScrollArea: Bool) -> ScrollProbeResult {
+        if horizontal && vertical { return .both }
+        if horizontal { return .horizontalOnly }
+        if vertical { return .verticalOnly }
+        return sawScrollArea ? .rangeUnknown : .none
+    }
+
+    static func chainEntry(role: String,
+                           horizontal: Bool,
+                           vertical: Bool,
+                           rangeUnknown: Bool) -> String {
+        let flags = "h=\(horizontal) v=\(vertical)"
+            + (rangeUnknown ? " rangeUnknown=yes" : "")
+        return "\(role) \(flags)"
+    }
+
     /// 异步探测；60ms 后台预算 + 80ms 主线程兜底，绝不阻塞事件 tap。
     static func request(point: CGPoint,
                         completion: @escaping (ScrollProbeResult, Report) -> Void) {
@@ -1088,6 +1201,7 @@ enum ScrollProbe {
 
         var horizontal = false
         var vertical = false
+        var sawScrollArea = false
         var chain: [String] = []
         var limit = 240
 
@@ -1097,21 +1211,15 @@ enum ScrollProbe {
             _ = AXUIElementSetMessagingTimeout(el, 0.05)
             inspect(el, depth: 0, maxDepth: 2,
                     horizontal: &horizontal, vertical: &vertical,
+                    sawScrollArea: &sawScrollArea,
                     chain: &chain, limit: &limit)
             current = axElement(copyAttribute(el, kAXParentAttribute as String))
             depth += 1
         }
 
-        let result: ScrollProbeResult
-        if horizontal && vertical {
-            result = .both
-        } else if horizontal {
-            result = .horizontalOnly
-        } else if vertical {
-            result = .verticalOnly
-        } else {
-            result = .none
-        }
+        let result = classify(horizontal: horizontal,
+                              vertical: vertical,
+                              sawScrollArea: sawScrollArea)
 
         let report = Report(result: result, horizontal: horizontal,
                             vertical: vertical,
@@ -1138,15 +1246,13 @@ enum ScrollProbe {
                                 maxDepth: Int,
                                 horizontal: inout Bool,
                                 vertical: inout Bool,
+                                sawScrollArea: inout Bool,
                                 chain: inout [String],
                                 limit: inout Int) {
         guard limit > 0 else { return }
         limit -= 1
 
         let role = stringAttribute(element, kAXRoleAttribute as String) ?? "?"
-        let title = stringAttribute(element, kAXTitleAttribute as String)
-            ?? stringAttribute(element, kAXDescriptionAttribute as String)
-            ?? ""
         let h = axElement(copyAttribute(element, kAXHorizontalScrollBarAttribute as String)) != nil
         let v = axElement(copyAttribute(element, kAXVerticalScrollBarAttribute as String)) != nil
         let orientation = stringAttribute(element, kAXOrientationAttribute as String)
@@ -1157,15 +1263,20 @@ enum ScrollProbe {
         let isScrollArea = role == "AXScrollArea" || role == "AXBrowser"
         if h || hBar { horizontal = true }
         if v || vBar { vertical = true }
+        if isScrollArea { sawScrollArea = true }
         if h || v || hBar || vBar || isScrollArea || depth == 0 {
-            let flags = "h=\(h || hBar) v=\(v || vBar)"
-            chain.append(String(repeating: "  ", count: depth) + "\(role) \(title) \(flags)")
+            let rangeUnknown = isScrollArea && !h && !v
+            let entry = chainEntry(role: role, horizontal: h || hBar,
+                                   vertical: v || vBar,
+                                   rangeUnknown: rangeUnknown)
+            chain.append(String(repeating: "  ", count: depth) + entry)
         }
 
         guard depth < maxDepth else { return }
         for child in children(element).prefix(30) {
             inspect(child, depth: depth + 1, maxDepth: maxDepth,
                     horizontal: &horizontal, vertical: &vertical,
+                    sawScrollArea: &sawScrollArea,
                     chain: &chain, limit: &limit)
             if limit <= 0 { break }
         }
@@ -2890,6 +3001,8 @@ enum SelfTest {
         testPanGating(&harness)
         testAxisLock(&harness)
         testTargetPolicy(&harness)
+        testProbeClassification(&harness)
+        testSequenceRebuild(&harness)
         testPanCancelAndReverse(&harness)
         printGlideTable()
 
@@ -3792,6 +3905,180 @@ enum SelfTest {
                       "\(axisDeltas(afterSwitch, axis: .vertical))")
         harness.check(sVelocity.horizontal == 0 && sVelocity.vertical != 0,
                       "换向后的惯性只作用于垂直轴")
+    }
+
+    private struct SequenceStats {
+        var began = 0
+        var ended = 0
+        var changedWithoutBegin = 0
+        var beganWhileActive = 0
+        var total = 0.0
+        var lastPhase: GesturePhase?
+    }
+
+    private static func sequenceStats(_ actions: [PanMachine.Action],
+                                      axis: ScrollAxis) -> SequenceStats {
+        var stats = SequenceStats()
+        var active = false
+        for action in actions {
+            guard case .scroll(let a, let delta, let phase) = action, a == axis else {
+                continue
+            }
+            stats.lastPhase = phase
+            switch phase {
+            case .began:
+                if active { stats.beganWhileActive += 1 }
+                stats.began += 1
+                active = true
+                stats.total += delta
+            case .changed:
+                if !active { stats.changedWithoutBegin += 1 }
+                stats.total += delta
+            case .ended:
+                stats.ended += 1
+                active = false
+            }
+        }
+        return stats
+    }
+
+    private static func testSequenceRebuild(_ harness: inout Harness) {
+        print("\n[手势重建] rangeUnknown 周期 ended+began")
+
+        // 60 帧、每 20ms 一次，持续 1.2s；每 250ms 重建一次。
+        var p = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                              invert: false,
+                                              naturalScrolling: true,
+                                              axisLock: .target))
+        _ = p.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        p.applyProbe(.rangeUnknown)
+        var actions: [PanMachine.Action] = []
+        for i in 1...60 {
+            actions += p.mouseMoved(to: point(100, 100),
+                                    rawDelta: CGSize(width: 0, height: 6),
+                                    timestamp: 1000 + Double(i) * 0.02)
+        }
+        let up = p.mouseUp(button: 3, at: point(100, 100),
+                           rawDelta: .zero, timestamp: 1001.22)
+        var velocity = PanVelocity.zero
+        if case .finish(let upActions, let v) = up {
+            actions += upActions
+            velocity = v
+        } else {
+            harness.check(false, "长手势松手应为 finish")
+        }
+
+        let stats = sequenceStats(actions, axis: .vertical)
+        harness.check(stats.began > 1 && stats.ended >= stats.began,
+                      "rangeUnknown 长手势出现多次 began/ended",
+                      "began=\(stats.began) ended=\(stats.ended)")
+        harness.check(stats.beganWhileActive == 0,
+                      "每次 began 前没有未结束的旧序列",
+                      "beganWhileActive=\(stats.beganWhileActive)")
+        harness.check(stats.changedWithoutBegin == 0,
+                      "没有无 began 的 changed",
+                      "changedWithoutBegin=\(stats.changedWithoutBegin)")
+        harness.check(abs(stats.total - 360) < 0.0001,
+                      "重建不改变累计位移",
+                      "total=\(stats.total) expected=360")
+        harness.check(stats.lastPhase == .ended,
+                      "松手后最后一条是 ended")
+        harness.check(velocity.vertical != 0 && velocity.horizontal == 0,
+                      "重建不影响松手动量轴")
+        harness.check(p.lockedAxis == nil,
+                      "rangeUnknown 自由模式不改变方向锁定")
+
+        // 明确滚动条：长手势只开一条序列，不重建。
+        var plain = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                  invert: false,
+                                                  naturalScrolling: true,
+                                                  axisLock: .target))
+        _ = plain.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        plain.applyProbe(.both)
+        var plainActions: [PanMachine.Action] = []
+        for i in 1...60 {
+            plainActions += plain.mouseMoved(to: point(100, 100),
+                                              rawDelta: CGSize(width: 0, height: 6),
+                                              timestamp: 1000 + Double(i) * 0.02)
+        }
+        if case .finish(let upActions, _) = plain.mouseUp(button: 3,
+                                                           at: point(100, 100),
+                                                           rawDelta: .zero,
+                                                           timestamp: 1001.30) {
+            plainActions += upActions
+        }
+        let plainStats = sequenceStats(plainActions, axis: .vertical)
+        harness.check(plainStats.began == 1 && plainStats.ended == 1 &&
+                      plainStats.changedWithoutBegin == 0,
+                      "both 时整段只有一条 began/changed/ended",
+                      "began=\(plainStats.began) ended=\(plainStats.ended)")
+
+        // 两轴都遵守重建。
+        var twoAxis = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                    invert: false,
+                                                    naturalScrolling: true,
+                                                    axisLock: .target))
+        _ = twoAxis.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        twoAxis.applyProbe(.rangeUnknown)
+        var twoActions: [PanMachine.Action] = []
+        for i in 1...20 {
+            twoActions += twoAxis.mouseMoved(to: point(100, 100),
+                                              rawDelta: CGSize(width: 6, height: 6),
+                                              timestamp: 1000 + Double(i) * 0.02)
+        }
+        let hStats = sequenceStats(twoActions, axis: .horizontal)
+        let vStats = sequenceStats(twoActions, axis: .vertical)
+        harness.check(hStats.began > 1 && hStats.changedWithoutBegin == 0 &&
+                      vStats.began > 1 && vStats.changedWithoutBegin == 0,
+                      "自由两轴都按序列重建",
+                      "h=\(hStats.began) v=\(vStats.began)")
+
+        // 重建不改变已有主导轴锁定。
+        var locked = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                   invert: false,
+                                                   naturalScrolling: true,
+                                                   axisLock: .target))
+        _ = locked.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        locked.applyProbe(.both)
+        _ = locked.mouseMoved(to: point(100, 100),
+                              rawDelta: CGSize(width: 8, height: 0),
+                              timestamp: 1000.02)
+        let lockBefore = locked.lockedAxis
+        locked.applyProbe(.rangeUnknown)
+        for i in 1...20 {
+            _ = locked.mouseMoved(to: point(100, 100),
+                                  rawDelta: CGSize(width: 0, height: 6),
+                                  timestamp: 1000.04 + Double(i) * 0.02)
+        }
+        harness.check(lockBefore == .horizontal && locked.lockedAxis == .horizontal,
+                      "重建不改变已锁定的主导轴",
+                      "before=\(String(describing: lockBefore)) after=\(String(describing: locked.lockedAxis))")
+    }
+
+    private static func testProbeClassification(_ harness: inout Harness) {
+        print("\n[探测判定] rangeUnknown / 链输出")
+        harness.check(ScrollProbe.classify(horizontal: false, vertical: false,
+                                            sawScrollArea: true) == .rangeUnknown,
+                      "有 AXScrollArea 无 scrollbar → rangeUnknown")
+        harness.check(ScrollProbe.classify(horizontal: false, vertical: false,
+                                            sawScrollArea: false) == .none,
+                      "无滚动容器 → none")
+        harness.check(ScrollProbe.classify(horizontal: true, vertical: false,
+                                            sawScrollArea: true) == .horizontalOnly,
+                      "横滚条 → horizontalOnly")
+        harness.check(ScrollProbe.classify(horizontal: false, vertical: true,
+                                            sawScrollArea: true) == .verticalOnly,
+                      "竖滚条 → verticalOnly")
+        harness.check(ScrollProbe.classify(horizontal: true, vertical: true,
+                                            sawScrollArea: true) == .both,
+                      "双滚条 → both")
+        let line = ScrollProbe.chainEntry(role: "AXScrollArea",
+                                          horizontal: false,
+                                          vertical: false,
+                                          rangeUnknown: true)
+        harness.check(line.contains("rangeUnknown=yes"),
+                      "诊断链标记 rangeUnknown",
+                      line)
     }
 
     private static func testPanCancelAndReverse(_ harness: inout Harness) {
