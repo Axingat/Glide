@@ -1312,6 +1312,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func setZoomMode(_ mode: ZoomMode) {
         settings.zoomMode = mode
+        DebugZoom.log("zoom mode -> \(mode.rawValue)")
         stopZoom()
         persistSettings()
         updateMenu()
@@ -1321,6 +1322,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for frame in frames {
             zoomFrameCountForTesting += 1
             lastZoomFrameForTesting = frame
+            if frame.phase == .began {
+                DebugZoom.log("zoom begin")
+            } else if frame.phase == .ended {
+                DebugZoom.log("zoom end")
+            }
             guard let event = GestureZoom.post(magnification: frame.magnification,
                                                phase: frame.phase) else { continue }
             guard !suppressOutputForTesting else { continue }

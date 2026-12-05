@@ -92,6 +92,7 @@ enum SelfTest {
         testCommandScrollModeGate(&harness)
         testZoomMenuStructure(&harness)
         testZoomModePersists(&harness)
+        testZoomLoggingGated(&harness)
         testBundleMetadata(&harness)
         testAsyncLog(&harness)
         testSettingsDomainMigration(&harness)
@@ -663,6 +664,37 @@ enum SelfTest {
         defaults.removePersistentDomain(forName: suite)
     }
 
+    private static func testZoomLoggingGated(_ harness: inout Harness) {
+        print("\n[缩放日志] 默认关闭 / begin+end 两行")
+        harness.check(!DebugZoom.enabled,
+                      "默认 --debug-zoom 关闭")
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glide-zoom-log-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let offURL = base.appendingPathComponent("off.log")
+        let off = ZoomLog(enabled: false, fileURL: offURL)
+        off.log("zoom begin")
+        off.log("zoom end")
+        off.flushForTesting(now: 0.25)
+        let offSize = (try? FileManager.default.attributesOfItem(atPath: offURL.path)[.size] as? NSNumber)?.intValue ?? 0
+        harness.check(offSize == 0,
+                      "关闭时零写盘",
+                      "size=\(offSize)")
+
+        let onURL = base.appendingPathComponent("on.log")
+        let on = ZoomLog(enabled: true, fileURL: onURL)
+        on.log("zoom begin")
+        on.log("zoom end")
+        on.flushForTesting(now: 0.25)
+        let lines = ((try? String(contentsOf: onURL, encoding: .utf8)) ?? "")
+            .split(separator: "\n").map(String.init)
+        harness.check(lines == ["zoom begin", "zoom end"],
+                      "开启时 begin/end 各一行",
+                      lines.joined(separator: " | "))
+    }
+
     private static func testBundleMetadata(_ harness: inout Harness) {
         print("\n[打包元数据] Glide.app/Contents/Info.plist")
         let path = FileManager.default.currentDirectoryPath + "/Glide.app/Contents/Info.plist"
@@ -670,10 +702,10 @@ enum SelfTest {
             harness.check(false, "能读取 Glide.app/Contents/Info.plist")
             return
         }
-        harness.check(info["CFBundleShortVersionString"] as? String == "1.0",
-                      "CFBundleShortVersionString = 1.0")
-        harness.check(info["CFBundleVersion"] as? String == "1",
-                      "CFBundleVersion = 1")
+        harness.check(info["CFBundleShortVersionString"] as? String == "1.1",
+                      "CFBundleShortVersionString = 1.1")
+        harness.check(info["CFBundleVersion"] as? String == "2",
+                      "CFBundleVersion = 2")
         harness.check(info["CFBundleIdentifier"] as? String == "local.glide",
                       "CFBundleIdentifier = local.glide")
         harness.check(info["CFBundleExecutable"] as? String == "Glide",

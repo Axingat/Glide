@@ -11,7 +11,7 @@
 ## 安装（其他人）
 
 ```bash
-# 1. 下载 https://github.com/Axingat/Glide/releases/latest 里的 Glide-1.0.zip 并解压
+# 1. 下载 https://github.com/Axingat/Glide/releases/latest 里的 Glide-1.1.zip 并解压
 # 2. 拖到「应用程序」，首次右键 → 打开（未公证）
 # 3. 系统设置 › 隐私与安全性 › 辅助功能 里勾选 Glide
 ```
@@ -74,6 +74,7 @@ Sources/Tools/    CLI / PanHarness / SelfTest（不进入 .app）
   辅助功能授权（未授权，点此请求…）   ← 仅未授权时出现
   滚动速度 ▸  ●1.0× / 0.7× / 1.5×
   复制粘贴 ▸  ●开 / 关
+  缩放 ▸  ●捏合 / ⌘+滚轮
   触发键：鼠标右键 ▸
       鼠标右键        ●（默认）
       鼠标中键
@@ -88,6 +89,7 @@ Sources/Tools/    CLI / PanHarness / SelfTest（不进入 .app）
 - 轴锁定固定为「按目标」：AX 探测的 horizontalOnly/verticalOnly/both/none/rangeUnknown 逻辑保留，用户不可改。
 - 「触发键」前四项固定为鼠标右键/中键/后退/前进；「自定义…」打开捕获窗口，支持鼠标 0..31 与键盘 keyCode+修饰键（含纯修饰键）。
 - 「复制粘贴」默认开：长按左键复制、单击中键粘贴；触发键设为中键时自动禁用中键粘贴并在菜单提示冲突。
+- 「缩放」默认捏合：按住右键滚轮 → 私有捏合手势；切到「⌘+滚轮」为公开 API 退路。
 - 手感参数写死：`rate=0.998/ms`、停止阈值 `0.005pt/ms`、动量封顶 `8000pt/s`、拖动每轴每 tick 10pt，不再暴露菜单。
 - 设置保存在 `UserDefaults` 域 `local.glide`。首次启动若新域无配置，会从旧域 `local.wheel-inertia` 只读迁移一次并置 `migratedFromWheelInertia=true`；旧域保留，不删除。
 
@@ -125,6 +127,16 @@ Sources/Tools/    CLI / PanHarness / SelfTest（不进入 .app）
 - **单击中键粘贴**：吞掉中键 down/up，发 `⌘V`。
 - 触发键=中键时禁用中键粘贴，菜单标题显示 `复制粘贴（中键粘贴已禁用：触发键=中键）`；中键仍按触发键平移。
 - 复制/粘贴不影响右键/后退/前进平移；左键普通单击/双击/拖选/拖放零拦截（已复制后的那一次 up 除外）。
+
+## 缩放（右键 + 滚轮）
+
+- 按住**右键**（固定 buttonNumber 1，与平移触发键解耦）滚动滚轮：向上放大、向下缩小。
+- 一格 = 0.05；8ms 帧驱动，单帧封顶 0.25；停止 100ms 后发 ended。
+- 菜单「缩放 ▸ 捏合 / ⌘+滚轮」二选一，默认捏合。
+  - **捏合**：`NSEventTypeGesture`(29) 私有事件；Figma/Preview/地图等画布应用通常识别。
+  - **⌘+滚轮**：复用无相位连续滚动并加 Command 修饰，适合不认私有捏合的 App；浏览器里可能表现为页面缩放。
+- 只在右键按住时吞滚轮；未按右键时普通滚轮完全原样放行。
+- 私有捏合可能在 macOS 升级后失效；失效时切 ⌘+滚轮，不影响平移/复制粘贴。
 
 ## 2D 平移与方向
 
@@ -165,6 +177,7 @@ tail -f /tmp/glide-debug-pan.log
 
 - 首行打印 `ax=` / `post=` / `natural=` / `axisLock=` / `speed=` / 触发键；确认 `ax=true` 且 `post=true`（ad-hoc 重建后授权可能失效）。
 - 默认只记语义事件：tap 重建、probe 结果、copy/paste 触发、动量异常、配置变更；不记每帧 emit、不记每次 mouse move。
+- 缩放日志单独用 `--debug-zoom` 开启，写 `/tmp/glide-debug-zoom.log`；只记 zoom begin/end 与模式切换。
 - 每个滑动手势只保留低频率的 probe/axis 摘要，不再打印 `emit wheelGrid` / `grid tick`。
 
 ### `--probe`（AX 目标探测）
@@ -233,8 +246,9 @@ tail -f /tmp/glide-debug-pan.log
 - **安全输入 / 全屏独占应用**：事件 tap 可能收不到事件；此时不会拦截也不会合成。
 - **触发键范围**：鼠标 0–31、键盘任意 keyCode；纯修饰键也可绑定。
 - **键盘触发会吞掉绑定键**：短按会重放，长按+移动期间自动重复被丢弃。
-- **普通滚轮不处理**：没有任何滚轮平滑/惯性；滚轮事件甚至不在事件 tap 的 mask 里。
-- **HID 无相位 wheel 与 Accessibility Zoom**：OpenLogi 记录过 HID 投无相位 wheel 会劫持「按住修饰键滚动缩放」；本工具不接管普通滚轮、也不实现 zoom 事件类型，这一层刻意不进。若系统开启该缩放，按住其修饰键滚轮仍走系统原逻辑。
+- **普通滚轮**：未按右键时原样放行，不做平滑/惯性；只有右键按住且捏合模式时吞滚轮。
+- **私有捏合**：依赖未文档化 CGEvent 字段，某些 App/系统版本可能不认；菜单可切 ⌘+滚轮退路。
+- **HID 无相位 wheel 与 Accessibility Zoom**：本工具不接管系统辅助功能 Zoom；若系统开启该缩放，按住其修饰键滚轮仍走系统原逻辑。
 
 ## 明确不做
 
