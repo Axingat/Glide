@@ -103,7 +103,8 @@ defaults write local.wheel-inertia panButtonNumber -int 3
   - `both` / 探测失败 / 超时：走主导轴逻辑——累计 6 pt 后锁主轴，锁定前不发；次轴一律 0；每个事件次轴 >1.5×主轴且连续 3 个事件才切换。
   - `none`（无滚动条、无限画布、自绘滚动）：自由两轴都发，不限制斜移。
   - `rangeUnknown`（有 AXScrollArea 但 AX 没有 scrollbar/range，Orca/Electron 常见）：按自由两轴处理。
-  - `rangeUnknown` 在“穿透模式=自动”下改用**滚轮格**：`continuous=0`、像素 `PointDeltaAxis1/2`、无 scroll/momentum phase；Chromium 当普通滚动自己平滑，惯性也按 8ms tick 发，不走 gesture/重建。
+  - `rangeUnknown` 在“穿透模式=自动”下改用**滚轮格**：`continuous=1`、像素 `PointDeltaAxis1/2`、`scrollPhase=0` / `momentumPhase=0`（无相位 continuous）；Chromium 当普通滚动自己平滑，惯性也按 8ms tick 发，不走 gesture/重建。
+  - 事件按 OpenLogi 的写序三个 delta 字段写满：整数行 → fixed-point（point*65536/10）→ point，point 最后写保证像素精度；投放用 `.cghidEventTap` + `CGEventSource(stateID: .hidSystemState)`。
   - 滚轮格由固定 8ms timer 排空累计器；输入事件只累计，第一个输入立即出首 tick，gesture→wheelGrid 切换会把未发位移在第一帧补出，不再重过阈值。
   - 仍然是手势模式时，`none`/`rangeUnknown` **只在停顿后重建**：连续移动不重建；检测到上一帧到本帧 ≥120ms 无位移，下一帧才补 `ended` + 新 `began`，不重置累计位移/方向锁定/惯性。明确滚动条目标不重建。
   - 手势开始先用**同一 App（pid + bundle id）的缓存**立即定策略（TTL 45s）；没有缓存则先按自由两轴立即发，AX 探测在后台，结果只影响后续帧。菜单可手动选“主导轴”或“自由”绕过探测。
@@ -194,6 +195,7 @@ pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'; open "Wheel Inertia.ap
 - **安全输入 / 全屏独占应用**：事件 tap 可能收不到事件；此时不会拦截也不会合成。
 - **键号范围 0–31**：学习模式只捕获这个范围；其他键号不会绑定。
 - **普通滚轮不处理**：没有任何滚轮平滑/惯性；滚轮事件甚至不在事件 tap 的 mask 里。
+- **HID 无相位 wheel 与 Accessibility Zoom**：OpenLogi 记录过 HID 投无相位 wheel 会劫持「按住修饰键滚动缩放」；本工具不接管普通滚轮、也不实现 zoom 事件类型，这一层刻意不进。若系统开启该缩放，按住其修饰键滚轮仍走系统原逻辑。
 
 ## 明确不做
 

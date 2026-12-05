@@ -1149,7 +1149,7 @@ enum SyntheticScroll {
     static let magic: Int64 = 0x574845454C494E41          // "WHEELINA"
     static let ownerMarker: Int64 = 0x494E45525449414C    // "INERTIAL"
     static let maxPixelDelta = 2000
-    private static let source = CGEventSource(stateID: .privateState)
+    private static let source = CGEventSource(stateID: .hidSystemState)
 
     static func momentumEvent(axis: ScrollAxis,
                               deltaPoints: Int,
@@ -1169,13 +1169,13 @@ enum SyntheticScroll {
                   momentumPhase: 0)
     }
 
-    /// 滚轮格：continuous=0，像素 PointDelta，无 phase/momentum。
+    /// 滚轮格：continuous=1 + 像素字段，零 phase/momentum（OpenLogi 的无相位 continuous）。
     static func wheelGridEvent(axis: ScrollAxis, deltaPoints: Int) -> CGEvent? {
         makeEvent(axis: axis,
                   deltaPoints: deltaPoints,
                   scrollPhase: 0,
                   momentumPhase: 0,
-                  continuous: false)
+                  continuous: true)
     }
 
     private static func makeEvent(axis: ScrollAxis,
@@ -1186,7 +1186,7 @@ enum SyntheticScroll {
         guard let source else { return nil }
         let clamped = max(min(deltaPoints, maxPixelDelta), -maxPixelDelta)
         // 内部水平轴「向右为正」；CG axis2 正方向是向左，所以这里取反。
-        let fieldDelta = axis == .horizontal ? -clamped : clamped
+        let fieldDelta = Int64(axis == .horizontal ? -clamped : clamped)
         guard let event = CGEvent(scrollWheelEvent2Source: source,
                                   units: .pixel,
                                   wheelCount: 2,
@@ -1194,25 +1194,18 @@ enum SyntheticScroll {
                                   wheel2: 0,
                                   wheel3: 0) else { return nil }
 
-        event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: 0)
-        event.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: 0)
-        event.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: 0)
-        event.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: 0)
-        event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: 0)
-        event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: 0)
-
-        switch axis {
-        case .vertical:
-            event.setIntegerValueField(.scrollWheelEventPointDeltaAxis1,
-                                       value: Int64(fieldDelta))
-            event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1,
-                                      value: Double(fieldDelta))
-        case .horizontal:
-            event.setIntegerValueField(.scrollWheelEventPointDeltaAxis2,
-                                       value: Int64(fieldDelta))
-            event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2,
-                                      value: Double(fieldDelta))
-        }
+        let axis1 = axis == .vertical ? fieldDelta : 0
+        let axis2 = axis == .horizontal ? fieldDelta : 0
+        // OpenLogi 实测写序：先整数行，再 fixed-point，最后 point；
+        // point 最后写才是权威值，否则 <10pt 会被 8pt/行量化掉。
+        event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: axis1 / 10)
+        event.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: axis2 / 10)
+        event.setIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1,
+                                   value: axis1 * 65536 / 10)
+        event.setIntegerValueField(.scrollWheelEventFixedPtDeltaAxis2,
+                                   value: axis2 * 65536 / 10)
+        event.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: axis1)
+        event.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: axis2)
 
         event.setIntegerValueField(.scrollWheelEventIsContinuous, value: continuous ? 1 : 0)
         event.setIntegerValueField(.scrollWheelEventScrollPhase, value: scrollPhase)
@@ -3926,10 +3919,11 @@ enum SelfTest {
                       "isContinuous = 1（按触控板处理）")
         harness.check(vertical.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == 12,
                       "垂直 pointDeltaAxis1 = 像素位移")
-        harness.check(vertical.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1) == 12,
-                      "垂直 fixedPtDeltaAxis1 与像素一致")
-        harness.check(vertical.getIntegerValueField(.scrollWheelEventDeltaAxis1) == 0,
-                      "行增量清零，避免双重滚动")
+        harness.check(vertical.getIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1) ==
+                      Int64(12) * 65536 / 10,
+                      "垂直 fixedPtDeltaAxis1 = point*65536/10")
+        harness.check(vertical.getIntegerValueField(.scrollWheelEventDeltaAxis1) == 1,
+                      "垂直整数行 = point/10")
         harness.check(vertical.getIntegerValueField(.scrollWheelEventScrollPhase) == 0,
                       "惯性事件的 scrollPhase = 0")
         harness.check(vertical.getIntegerValueField(.scrollWheelEventMomentumPhase) ==
@@ -3938,8 +3932,11 @@ enum SelfTest {
 
         harness.check(horizontal.getIntegerValueField(.scrollWheelEventPointDeltaAxis2) == -12,
                       "内部向右 +12 → axis2 = -12（CG 正方向向左）")
-        harness.check(horizontal.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2) == -12,
-                      "水平 fixedPtDeltaAxis2 与像素一致")
+        harness.check(horizontal.getIntegerValueField(.scrollWheelEventFixedPtDeltaAxis2) ==
+                      Int64(-12) * 65536 / 10,
+                      "水平 fixedPtDeltaAxis2 = point*65536/10")
+        harness.check(horizontal.getIntegerValueField(.scrollWheelEventDeltaAxis2) == -1,
+                      "水平整数行 = point/10")
         harness.check(horizontal.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == 0,
                       "水平事件不污染 axis1")
         harness.check(horizontal.getIntegerValueField(.scrollWheelEventMomentumPhase) ==
@@ -3965,6 +3962,19 @@ enum SelfTest {
         let replay = CGEvent(source: nil)!
         SyntheticScroll.markForReplay(replay)
         harness.check(SyntheticScroll.isMine(replay), "重放的触发键点击可被自己识别")
+
+        // <10pt 帧：line=0，但 point 后写仍保住 3px。
+        if let small = SyntheticScroll.gestureEvent(axis: .vertical,
+                                                     deltaPoints: 3,
+                                                     phase: .changed) {
+            harness.check(small.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == 3,
+                          "小位移 point 最后写保住像素")
+            harness.check(small.getIntegerValueField(.scrollWheelEventDeltaAxis1) == 0,
+                          "小位移整数行可为 0")
+            harness.check(small.getIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1) ==
+                          Int64(3) * 65536 / 10,
+                          "小位移 fixed-point 写满")
+        }
     }
 
     private static func point(_ x: Double) -> CGPoint {
@@ -4725,11 +4735,13 @@ enum SelfTest {
             harness.check(false, "能创建滚轮格事件")
             return
         }
-        harness.check(v.getIntegerValueField(.scrollWheelEventIsContinuous) == 0,
-                      "滚轮格 isContinuous=0")
+        harness.check(v.getIntegerValueField(.scrollWheelEventIsContinuous) == 1,
+                      "滚轮格 isContinuous=1（无相位 continuous）")
         harness.check(v.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == 12 &&
-                      v.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1) == 12,
-                      "滚轮格垂直像素 delta")
+                      v.getIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1) ==
+                        Int64(12) * 65536 / 10 &&
+                      v.getIntegerValueField(.scrollWheelEventDeltaAxis1) == 1,
+                      "滚轮格三字段写满：point/fixed/line")
         harness.check(v.getIntegerValueField(.scrollWheelEventScrollPhase) == 0 &&
                       v.getIntegerValueField(.scrollWheelEventMomentumPhase) == 0,
                       "滚轮格无 phase/momentum")
@@ -4762,7 +4774,7 @@ enum SelfTest {
         }
         harness.check(events.count == pixels.count &&
                       events.allSatisfy {
-                          $0.getIntegerValueField(.scrollWheelEventIsContinuous) == 0 &&
+                          $0.getIntegerValueField(.scrollWheelEventIsContinuous) == 1 &&
                           $0.getIntegerValueField(.scrollWheelEventScrollPhase) == 0 &&
                           $0.getIntegerValueField(.scrollWheelEventMomentumPhase) == 0
                       },
