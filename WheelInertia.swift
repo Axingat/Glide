@@ -201,6 +201,18 @@ struct InertiaEngine {
 
 // MARK: - 侧键平移状态机（纯逻辑，可自检）
 
+enum AxisLockMode: String, CaseIterable {
+    case auto
+    case free
+
+    var title: String {
+        switch self {
+        case .auto: return "自动（锁定主轴）"
+        case .free: return "自由（两轴都发）"
+        }
+    }
+}
+
 /// 侧键平移参数。
 /// 内部水平轴「向右为正」，垂直轴与 axis1 一致「向上为正」。
 /// 自然滚动 true：右拖 → 内部负（axis2 正 = 向左滚），上拖 → 内部负（axis1 负 = 向下滚）。
@@ -214,10 +226,12 @@ struct PanConfig {
     var clickDurationThreshold: TimeInterval
     var velocityWindow: TimeInterval
     var maxVelocity: Double
+    var axisLock: AxisLockMode
 
     static let sensitivityRange = 0.5...3.0
     static let defaultInvert = false
     static let defaultNaturalScrolling = true
+    static let defaultAxisLock = AxisLockMode.auto
 
     init(enabled: Bool = true,
          buttonNumber: Int64 = PanButtonMigration.defaultButton,
@@ -227,7 +241,8 @@ struct PanConfig {
          clickDistanceThreshold: Double = 3.0,
          clickDurationThreshold: TimeInterval = 0.25,
          velocityWindow: TimeInterval = 0.08,
-         maxVelocity: Double = 8000.0) {
+         maxVelocity: Double = 8000.0,
+         axisLock: AxisLockMode = PanConfig.defaultAxisLock) {
         self.enabled = enabled
         self.buttonNumber = buttonNumber
         self.sensitivity = sensitivity
@@ -237,6 +252,7 @@ struct PanConfig {
         self.clickDurationThreshold = clickDurationThreshold
         self.velocityWindow = velocityWindow
         self.maxVelocity = maxVelocity
+        self.axisLock = axisLock
     }
 
     func sanitized() -> PanConfig {
@@ -354,6 +370,15 @@ struct PanMachine {
     private(set) var maxMovement: Double = 0
     private(set) var hasBegunHorizontal = false
     private(set) var hasBegunVertical = false
+    private(set) var lockedAxis: ScrollAxis?
+
+    private var pendingHorizontal = 0.0
+    private var pendingVertical = 0.0
+    private var switchVotes = 0
+
+    private static let axisLockThreshold = 6.0
+    private static let switchRatio = 1.5
+    private static let switchVotesRequired = 3
 
     private var startPoint = CGPoint.zero
     private var lastPoint = CGPoint.zero
@@ -377,6 +402,10 @@ struct PanMachine {
         maxMovement = 0
         hasBegunHorizontal = false
         hasBegunVertical = false
+        lockedAxis = nil
+        pendingHorizontal = 0
+        pendingVertical = 0
+        switchVotes = 0
         startPoint = point
         lastPoint = point
         travelPoint = point
@@ -396,14 +425,19 @@ struct PanMachine {
         maxMovement = max(maxMovement, distance(from: startPoint, to: next))
         appendSample(timestamp, next)
 
-        if !hasBegunAny {
-            guard maxMovement >= config.clickDistanceThreshold else { return [] }
-            return beginActions(to: next)
+        if config.axisLock == .free {
+            if !hasBegunAny {
+                guard maxMovement >= config.clickDistanceThreshold else { return [] }
+                return beginActions(to: next)
+            }
+            let move = delta(from: lastPoint, to: next)
+            lastPoint = next
+            return changedActions(for: move)
         }
 
         let move = delta(from: lastPoint, to: next)
         lastPoint = next
-        return changedActions(for: move)
+        return autoMoved(move)
     }
 
     mutating func mouseUp(button: Int64,
@@ -412,6 +446,9 @@ struct PanMachine {
                           timestamp: TimeInterval) -> UpResult {
         guard isActive, config.enabled, button == config.buttonNumber else {
             return .ignored
+        }
+        if config.axisLock == .auto {
+            return finishAuto(point: point, rawDelta: rawDelta, timestamp: timestamp)
         }
 
         let duration = timestamp - startTime
@@ -450,6 +487,136 @@ struct PanMachine {
         reset()
         if isShortClick { return .replay }
         return .finish(actions: actions, releaseVelocity: releaseVelocity)
+    }
+
+    private mutating func finishAuto(point: CGPoint,
+                                     rawDelta: CGSize?,
+                                     timestamp: TimeInterval) -> UpResult {
+        let duration = timestamp - startTime
+        let next = advance(to: point, rawDelta: rawDelta)
+        maxMovement = max(maxMovement, distance(from: startPoint, to: next))
+        appendSample(timestamp, next)
+        let move = delta(from: lastPoint, to: next)
+        lastPoint = next
+
+        let isShortClick = maxMovement < config.clickDistanceThreshold &&
+            duration < config.clickDurationThreshold
+        if isShortClick {
+            reset()
+            return .replay
+        }
+
+        var actions: [Action] = []
+        var releaseVelocity = PanVelocity.zero
+
+        if lockedAxis == nil {
+            pendingHorizontal += move.horizontal
+            pendingVertical += move.vertical
+            if maxMovement >= config.clickDistanceThreshold {
+                let axis: ScrollAxis = abs(pendingHorizontal) >= abs(pendingVertical)
+                    ? .horizontal : .vertical
+                lockedAxis = axis
+                switchVotes = 0
+                let delta = axis == .horizontal ? pendingHorizontal : pendingVertical
+                if axis == .horizontal {
+                    hasBegunHorizontal = true
+                } else {
+                    hasBegunVertical = true
+                }
+                if delta != 0 {
+                    actions.append(.scroll(axis: axis, delta: delta, phase: .began))
+                }
+                releaseVelocity = lockedVelocity(sampledVelocity())
+                actions += endedActions()
+            } else {
+                // 长按但几乎没有移动：保持原有空 began/ended，不触发平移。
+                actions = [
+                    .scroll(axis: .horizontal, delta: 0, phase: .began),
+                    .scroll(axis: .vertical, delta: 0, phase: .began),
+                    .scroll(axis: .horizontal, delta: 0, phase: .ended),
+                    .scroll(axis: .vertical, delta: 0, phase: .ended),
+                ]
+            }
+        } else {
+            actions += autoMoved(move)
+            releaseVelocity = lockedVelocity(sampledVelocity())
+            actions += endedActions()
+        }
+
+        reset()
+        return .finish(actions: actions, releaseVelocity: releaseVelocity)
+    }
+
+    /// 自动轴锁定。锁定前只累计不发送；达到 6 pt 后按累计 |dx|/|dy| 锁主轴。
+    /// 锁定后主轴的每个事件正常发出，次轴一律为 0；连续 3 个事件的
+    /// 次轴位移都超过主轴 1.5 倍时切换一次。
+    private mutating func autoMoved(_ move: PanDelta) -> [Action] {
+        let horizontal = abs(move.horizontal)
+        let vertical = abs(move.vertical)
+
+        if let axis = lockedAxis {
+            let primary = axis == .horizontal ? horizontal : vertical
+            let secondary = axis == .horizontal ? vertical : horizontal
+            if secondary > primary * Self.switchRatio {
+                switchVotes += 1
+            } else {
+                switchVotes = 0
+            }
+
+            if switchVotes >= Self.switchVotesRequired {
+                let newAxis: ScrollAxis = axis == .horizontal ? .vertical : .horizontal
+                var actions: [Action] = []
+                if axis == .horizontal {
+                    hasBegunHorizontal = false
+                    actions.append(.scroll(axis: .horizontal, delta: 0, phase: .ended))
+                } else {
+                    hasBegunVertical = false
+                    actions.append(.scroll(axis: .vertical, delta: 0, phase: .ended))
+                }
+                if newAxis == .horizontal {
+                    hasBegunHorizontal = true
+                } else {
+                    hasBegunVertical = true
+                }
+                lockedAxis = newAxis
+                switchVotes = 0
+                let delta = newAxis == .horizontal ? move.horizontal : move.vertical
+                if delta != 0 {
+                    actions.append(.scroll(axis: newAxis, delta: delta, phase: .began))
+                }
+                return actions
+            }
+
+            let delta = axis == .horizontal ? move.horizontal : move.vertical
+            return delta == 0 ? [] : [.scroll(axis: axis, delta: delta, phase: .changed)]
+        }
+
+        pendingHorizontal += move.horizontal
+        pendingVertical += move.vertical
+        guard maxMovement >= Self.axisLockThreshold else { return [] }
+
+        let axis: ScrollAxis = abs(pendingHorizontal) >= abs(pendingVertical)
+            ? .horizontal : .vertical
+        lockedAxis = axis
+        switchVotes = 0
+        let delta = axis == .horizontal ? pendingHorizontal : pendingVertical
+        if axis == .horizontal {
+            hasBegunHorizontal = true
+        } else {
+            hasBegunVertical = true
+        }
+        return delta == 0 ? [] : [.scroll(axis: axis, delta: delta, phase: .began)]
+    }
+
+    private func lockedVelocity(_ velocity: PanVelocity) -> PanVelocity {
+        switch lockedAxis {
+        case .horizontal:
+            return PanVelocity(horizontal: velocity.horizontal, vertical: 0)
+        case .vertical:
+            return PanVelocity(horizontal: 0, vertical: velocity.vertical)
+        case nil:
+            return .zero
+        }
     }
 
     /// 取消当前平移；已经开始的轴各补一个 ended。
@@ -567,6 +734,10 @@ struct PanMachine {
         hasBegunHorizontal = false
         hasBegunVertical = false
         usingRawDelta = false
+        lockedAxis = nil
+        pendingHorizontal = 0
+        pendingVertical = 0
+        switchVotes = 0
         samples.removeAll(keepingCapacity: true)
     }
 }
@@ -859,6 +1030,44 @@ enum PanHarness {
                           rawDeltas: rawDeltas)
     }
 
+    private static func deliverFirstAxis(_ actions: [PanMachine.Action],
+                                          axis: ScrollAxis,
+                                          startX: CGFloat,
+                                          startY: CGFloat) -> CGPoint? {
+        guard let action = actions.first(where: {
+            if case .scroll(let a, _, _) = $0 { return a == axis }
+            return false
+        }), case let .scroll(_, delta, phase) = action,
+              let cg = SyntheticScroll.gestureEvent(axis: axis,
+                                                     deltaPoints: Int(delta.rounded()),
+                                                     phase: phase),
+              let event = NSEvent(cgEvent: cg) else { return nil }
+        let (window, scroll) = makeScrollView()
+        defer { window.orderOut(nil) }
+        scroll.contentView.scroll(to: NSPoint(x: startX, y: startY))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        scroll.scrollWheel(with: event)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        return scroll.contentView.bounds.origin
+    }
+
+    private static func runJitter(_ mode: AxisLockMode) -> (actions: Int, endY: CGFloat) {
+        var machine = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                    invert: false,
+                                                    naturalScrolling: false,
+                                                    axisLock: mode))
+        _ = machine.mouseDown(button: 3, at: NSPoint(x: 500, y: 500), timestamp: 1000)
+        let actions = machine.mouseMoved(to: NSPoint(x: 506, y: 503),
+                                          rawDelta: CGSize(width: 6, height: 3),
+                                          timestamp: 1000.02)
+        let vertical = actions.filter {
+            if case .scroll(.vertical, _, _) = $0 { return true }
+            return false
+        }
+        let end = deliverFirstAxis(actions, axis: .vertical, startX: 0, startY: 50)
+        return (vertical.count, end?.y ?? 50)
+    }
+
     static func runCLI() -> Bool {
         let application = NSApplication.shared
         application.setActivationPolicy(.accessory)
@@ -976,6 +1185,22 @@ enum PanHarness {
             if !ok { failed += 1 }
         }
 
+        let freeJitter = runJitter(.free)
+        let autoJitter = runJitter(.auto)
+        print(String(format: "\njitter: free actions=%d y=50.0→%.1f；auto actions=%d y=50.0→%.1f",
+                     freeJitter.actions, freeJitter.endY,
+                     autoJitter.actions, autoJitter.endY))
+        let jitterChecks: [(String, Bool, String)] = [
+            ("自由模式带抖动水平拖 → y 漂移", freeJitter.actions > 0 && freeJitter.endY != 50,
+             String(format: "actions=%d y=50.0→%.1f", freeJitter.actions, freeJitter.endY)),
+            ("自动轴锁定 → y 不变", autoJitter.actions == 0 && autoJitter.endY == 50,
+             String(format: "actions=%d y=50.0→%.1f", autoJitter.actions, autoJitter.endY)),
+        ]
+        for (name, ok, detail) in jitterChecks {
+            print("\(ok ? "✅" : "❌") \(name) — \(detail)")
+            if !ok { failed += 1 }
+        }
+
         print("")
         if failed == 0 {
             print("pan harness 通过")
@@ -1012,6 +1237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         static let panSensitivity = "panSensitivity"
         static let panInvert = "panDirectionInvert"
         static let panButton = "panButtonNumber"
+        static let axisLock = "axisLockMode"
         static let legacyBackButton = "backButtonNumber"
     }
 
@@ -1045,6 +1271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var panSensitivity = 1.25
     private var panInvert = PanConfig.defaultInvert
     private var panButtonNumber: Int64 = PanButtonMigration.defaultButton
+    private var axisLock = PanConfig.defaultAxisLock
 
     private var trusted = false
     private var tap: CFMachPort?
@@ -1071,6 +1298,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var panButtonMenu: NSMenu!
     private var panSensitivityMenu: NSMenu!
     private var panInvertItem: NSMenuItem!
+    private var axisLockMenu: NSMenu!
 
     // MARK: 生命周期
 
@@ -1082,6 +1310,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Key.stopSpeed: 5.0,
             Key.panSensitivity: 1.25,
             Key.panInvert: PanConfig.defaultInvert,
+            Key.axisLock: PanConfig.defaultAxisLock.rawValue,
         ])
         loadSettings()
         setupStatusItem()
@@ -1089,7 +1318,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshEnvironment(force: true)
         if DebugPan.enabled {
             let pan = panMachine.config
-            DebugPan.log("config enabled=\(enabled) button=\(panButtonNumber) sensitivity=\(panSensitivity) invert=\(panInvert) natural=\(pan.naturalScrolling) clickThreshold=\(pan.clickDistanceThreshold) tap=\(tap != nil) ax=\(AXIsProcessTrusted())")
+            DebugPan.log("config enabled=\(enabled) button=\(panButtonNumber) sensitivity=\(panSensitivity) invert=\(panInvert) natural=\(pan.naturalScrolling) axisLock=\(pan.axisLock.rawValue) clickThreshold=\(pan.clickDistanceThreshold) tap=\(tap != nil) ax=\(AXIsProcessTrusted())")
         }
     }
 
@@ -1126,12 +1355,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         panInvert = defaults.bool(forKey: Key.panInvert)
+        axisLock = AxisLockMode(rawValue: defaults.string(forKey: Key.axisLock) ?? "")
+            ?? PanConfig.defaultAxisLock
         let pan = PanConfig(
             enabled: enabled,
             buttonNumber: panButtonNumber,
             sensitivity: defaults.double(forKey: Key.panSensitivity),
             invert: panInvert,
-            naturalScrolling: SystemSettings.isNaturalScrolling()
+            naturalScrolling: SystemSettings.isNaturalScrolling(),
+            axisLock: axisLock
         ).sanitized()
         panSensitivity = pan.sensitivity
         panInvert = pan.invert
@@ -1147,6 +1379,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         defaults.set(panSensitivity, forKey: Key.panSensitivity)
         defaults.set(panInvert, forKey: Key.panInvert)
         defaults.set(Int(panButtonNumber), forKey: Key.panButton)
+        defaults.set(axisLock.rawValue, forKey: Key.axisLock)
     }
 
     private func applyConfig() {
@@ -1162,7 +1395,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             buttonNumber: panButtonNumber,
             sensitivity: panSensitivity,
             invert: panInvert,
-            naturalScrolling: SystemSettings.isNaturalScrolling()
+            naturalScrolling: SystemSettings.isNaturalScrolling(),
+            axisLock: axisLock
         ).sanitized()
     }
 
@@ -1266,6 +1500,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panSensitivityRoot.submenu = panSensitivityMenu
         menu.addItem(panSensitivityRoot)
 
+        let axisLockRoot = NSMenuItem(title: "轴锁定",
+                                      action: nil,
+                                      keyEquivalent: "")
+        axisLockMenu = NSMenu(title: "轴锁定")
+        for mode in AxisLockMode.allCases {
+            let item = NSMenuItem(title: mode.title,
+                                  action: #selector(pickAxisLock(_:)),
+                                  keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            axisLockMenu.addItem(item)
+        }
+        axisLockRoot.submenu = axisLockMenu
+        menu.addItem(axisLockRoot)
+
         panInvertItem = NSMenuItem(title: "平移方向反转",
                                    action: #selector(togglePanInvert),
                                    keyEquivalent: "")
@@ -1335,6 +1584,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         mark(thresholdMenu, value: stopSpeed)
         mark(panSensitivityMenu, value: panSensitivity)
         markInt(panButtonMenu, value: panButtonNumber)
+        for item in axisLockMenu.items {
+            if let raw = item.representedObject as? String {
+                item.state = raw == axisLock.rawValue ? .on : .off
+            }
+        }
         panInvertItem.state = panInvert ? .on : .off
         statusItem.button?.toolTip = buttonCapture.isCapturing
             ? "Wheel Inertia — 正在捕获按键，请按一个鼠标键"
@@ -1461,6 +1715,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateMenu()
     }
 
+    @objc private func pickAxisLock(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = AxisLockMode(rawValue: raw) else { return }
+        axisLock = mode
+        applyConfig()
+        persistSettings()
+        updateMenu()
+    }
+
     @objc private func togglePanInvert() {
         panInvert.toggle()
         applyConfig()
@@ -1477,6 +1740,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panSensitivity = 1.25
         panInvert = PanConfig.defaultInvert
         panButtonNumber = PanButtonMigration.defaultButton
+        axisLock = PanConfig.defaultAxisLock
         applyConfig()
         persistSettings()
         stopAllInertia()
@@ -2187,6 +2451,7 @@ enum SelfTest {
         testPanShortClick(&harness)
         testPanLongHold(&harness)
         testPanGating(&harness)
+        testAxisLock(&harness)
         testPanCancelAndReverse(&harness)
         printGlideTable()
 
@@ -2645,7 +2910,8 @@ enum SelfTest {
 
         var inverted = PanMachine(config: PanConfig(sensitivity: 1.0,
                                                      invert: true,
-                                                     naturalScrolling: true))
+                                                     naturalScrolling: true,
+                                                     axisLock: .free))
         _ = inverted.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
         let invertedMove = inverted.mouseMoved(to: point(110, 90), timestamp: 1000.02)
         let invertedHorizontal = axisAction(invertedMove, axis: .horizontal)
@@ -2674,7 +2940,8 @@ enum SelfTest {
 
         var single = PanMachine(config: PanConfig(sensitivity: 1.0,
                                                    invert: false,
-                                                   naturalScrolling: true))
+                                                   naturalScrolling: true,
+                                                   axisLock: .free))
         _ = single.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
         let singleMove = single.mouseMoved(to: point(110, 90), timestamp: 1000.02)
         let singleH = axisAction(singleMove, axis: .horizontal)?.delta ?? 0
@@ -2685,7 +2952,8 @@ enum SelfTest {
 
         var doubled = PanMachine(config: PanConfig(sensitivity: 2.0,
                                                     invert: false,
-                                                    naturalScrolling: true))
+                                                    naturalScrolling: true,
+                                                    axisLock: .free))
         _ = doubled.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
         let doubledMove = doubled.mouseMoved(to: point(110, 90), timestamp: 1000.02)
         let doubledH = axisAction(doubledMove, axis: .horizontal)?.delta ?? 0
@@ -2699,7 +2967,8 @@ enum SelfTest {
         print("\n[侧键 2D] phase 序列 / 松手两轴惯性")
         var p = PanMachine(config: PanConfig(sensitivity: 1.0,
                                               invert: false,
-                                              naturalScrolling: true))
+                                              naturalScrolling: true,
+                                              axisLock: .free))
         _ = p.mouseDown(button: 3, at: point(0, 100), timestamp: 1000)
         var actions = p.mouseMoved(to: point(10, 90), timestamp: 1000.02)
         actions += p.mouseMoved(to: point(30, 70), timestamp: 1000.04)
@@ -2834,6 +3103,165 @@ enum SelfTest {
         harness.check(off.mouseMoved(to: point(200), timestamp: 1000.02).isEmpty,
                       "开关关闭时零合成")
         harness.check(off.cancel().isEmpty, "开关关闭时 cancel 无事件")
+    }
+
+    private static func axisDeltas(_ actions: [PanMachine.Action],
+                                    axis: ScrollAxis) -> [Double] {
+        actions.compactMap { action in
+            if case .scroll(let a, let delta, _) = action, a == axis { return delta }
+            return nil
+        }
+    }
+
+    private static func testAxisLock(_ harness: inout Harness) {
+        print("\n[轴锁定] 主轴抑制 / 45° 稳定 / 换向滞后")
+
+        // 纯水平 + 累计 3 pt 竖向抖动：锁定前先累计，不提前发次轴。
+        var horizontal = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                       invert: false,
+                                                       naturalScrolling: true,
+                                                       axisLock: .auto))
+        _ = horizontal.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        _ = horizontal.mouseMoved(to: point(100, 100),
+                                  rawDelta: CGSize(width: 3, height: 1.5),
+                                  timestamp: 1000.02)
+        var hActions = horizontal.mouseMoved(to: point(100, 100),
+                                             rawDelta: CGSize(width: 3, height: 1.5),
+                                             timestamp: 1000.04)
+        hActions += horizontal.mouseMoved(to: point(100, 100),
+                                          rawDelta: CGSize(width: 6, height: 3),
+                                          timestamp: 1000.06)
+        let hLocked = horizontal.lockedAxis
+        let hUp = horizontal.mouseUp(button: 3, at: point(100, 100),
+                                      rawDelta: .zero, timestamp: 1000.10)
+        var hVelocity = PanVelocity.zero
+        if case .finish(let actions, let velocity) = hUp {
+            hActions += actions
+            hVelocity = velocity
+        } else {
+            harness.check(false, "水平轴锁定后松手应为 finish")
+        }
+        harness.check(hLocked == .horizontal, "水平+3pt抖动 → 锁水平")
+        harness.check(axisDeltas(hActions, axis: .vertical).isEmpty,
+                      "水平拖动整个过程 axis1 恒 0",
+                      "\(axisDeltas(hActions, axis: .vertical))")
+        harness.check(axisDeltas(hActions, axis: .horizontal).filter { $0 != 0 }.allSatisfy { $0 < 0 },
+                      "水平主轴照常发",
+                      "\(axisDeltas(hActions, axis: .horizontal))")
+        harness.check(hVelocity.horizontal != 0 && hVelocity.vertical == 0,
+                      "水平惯性只作用于水平轴")
+
+        // 纯垂直 + 累计 3 pt 水平抖动。
+        var vertical = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                     invert: false,
+                                                     naturalScrolling: true,
+                                                     axisLock: .auto))
+        _ = vertical.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        _ = vertical.mouseMoved(to: point(100, 100),
+                                rawDelta: CGSize(width: 1.5, height: 3),
+                                timestamp: 1000.02)
+        var vActions = vertical.mouseMoved(to: point(100, 100),
+                                           rawDelta: CGSize(width: 1.5, height: 3),
+                                           timestamp: 1000.04)
+        vActions += vertical.mouseMoved(to: point(100, 100),
+                                        rawDelta: CGSize(width: 3, height: 6),
+                                        timestamp: 1000.06)
+        let vLocked = vertical.lockedAxis
+        let vUp = vertical.mouseUp(button: 3, at: point(100, 100),
+                                    rawDelta: .zero, timestamp: 1000.10)
+        var vVelocity = PanVelocity.zero
+        if case .finish(let actions, let velocity) = vUp {
+            vActions += actions
+            vVelocity = velocity
+        } else {
+            harness.check(false, "垂直轴锁定后松手应为 finish")
+        }
+        harness.check(vLocked == .vertical, "垂直+3pt抖动 → 锁垂直")
+        harness.check(axisDeltas(vActions, axis: .horizontal).isEmpty,
+                      "垂直拖动整个过程 axis2 恒 0",
+                      "\(axisDeltas(vActions, axis: .horizontal))")
+        harness.check(axisDeltas(vActions, axis: .vertical).filter { $0 != 0 }.allSatisfy { $0 > 0 },
+                      "垂直主轴照常发",
+                      "\(axisDeltas(vActions, axis: .vertical))")
+        harness.check(vVelocity.horizontal == 0 && vVelocity.vertical != 0,
+                      "垂直惯性只作用于垂直轴")
+
+        // 45°：锁定首个主轴，之后不来回翻。
+        var diagonal = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                     invert: false,
+                                                     naturalScrolling: true,
+                                                     axisLock: .auto))
+        _ = diagonal.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        _ = diagonal.mouseMoved(to: point(100, 100),
+                                rawDelta: CGSize(width: 3, height: 3),
+                                timestamp: 1000.02)
+        var dActions = diagonal.mouseMoved(to: point(100, 100),
+                                            rawDelta: CGSize(width: 3, height: 3),
+                                            timestamp: 1000.04)
+        for i in 0..<6 {
+            dActions += diagonal.mouseMoved(to: point(100, 100),
+                                             rawDelta: CGSize(width: 3, height: 3),
+                                             timestamp: 1000.06 + Double(i) * 0.02)
+        }
+        let dLocked = diagonal.lockedAxis
+        harness.check(dLocked == .horizontal,
+                      "45°锁定首个主轴（水平）")
+        harness.check(axisDeltas(dActions, axis: .vertical).isEmpty,
+                      "45°不翻到垂直轴",
+                      "\(axisDeltas(dActions, axis: .vertical))")
+        _ = diagonal.mouseUp(button: 3, at: point(100, 100),
+                             rawDelta: .zero, timestamp: 1000.20)
+
+        // 先 30 pt 水平，再 40 pt 垂直：第 3 个垂直事件满足滞后后切换。
+        var switching = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                      invert: false,
+                                                      naturalScrolling: true,
+                                                      axisLock: .auto))
+        _ = switching.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        _ = switching.mouseMoved(to: point(100, 100),
+                                 rawDelta: CGSize(width: 3, height: 0),
+                                 timestamp: 1000.02)
+        var sActions = switching.mouseMoved(to: point(100, 100),
+                                             rawDelta: CGSize(width: 3, height: 0),
+                                             timestamp: 1000.04)
+        for _ in 0..<4 {
+            sActions += switching.mouseMoved(to: point(100, 100),
+                                              rawDelta: CGSize(width: 6, height: 0),
+                                              timestamp: 1000.06)
+        }
+        _ = switching.mouseMoved(to: point(100, 100),
+                                 rawDelta: CGSize(width: 0, height: 14),
+                                 timestamp: 1000.08)
+        _ = switching.mouseMoved(to: point(100, 100),
+                                 rawDelta: CGSize(width: 0, height: 13),
+                                 timestamp: 1000.10)
+        sActions += switching.mouseMoved(to: point(100, 100),
+                                          rawDelta: CGSize(width: 0, height: 13),
+                                          timestamp: 1000.12)
+        let afterSwitch = switching.mouseMoved(to: point(100, 100),
+                                                rawDelta: CGSize(width: 0, height: 10),
+                                                timestamp: 1000.14)
+        sActions += afterSwitch
+        let sLocked = switching.lockedAxis
+        let sUp = switching.mouseUp(button: 3, at: point(100, 100),
+                                     rawDelta: .zero, timestamp: 1000.16)
+        var sVelocity = PanVelocity.zero
+        if case .finish(let actions, let velocity) = sUp {
+            sActions += actions
+            sVelocity = velocity
+        } else {
+            harness.check(false, "换向锁定后松手应为 finish")
+        }
+        harness.check(sLocked == .vertical,
+                      "30pt 水平 + 40pt 垂直 → 滞后后切垂直")
+        harness.check(axisDeltas(afterSwitch, axis: .horizontal).isEmpty,
+                      "切换点后旧主轴 axis2 为 0",
+                      "\(axisDeltas(afterSwitch, axis: .horizontal))")
+        harness.check(axisDeltas(afterSwitch, axis: .vertical) == [10],
+                      "切换点后新主轴继续发 axis1",
+                      "\(axisDeltas(afterSwitch, axis: .vertical))")
+        harness.check(sVelocity.horizontal == 0 && sVelocity.vertical != 0,
+                      "换向后的惯性只作用于垂直轴")
     }
 
     private static func testPanCancelAndReverse(_ harness: inout Harness) {

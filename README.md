@@ -23,7 +23,7 @@ codesign -dv "Wheel Inertia.app"
 "Wheel Inertia.app/Contents/MacOS/WheelInertia" --pan-harness
 ```
 
-`--self-test` 只跑纯逻辑（平移状态机、两轴惯性、按键捕获、迁移、滚轮零处理），不创建窗口，不需要辅助功能权限。`--pan-harness` 用透明测试窗口里的 `NSScrollView`，把 `PanMachine` 产生的真实水平事件直接投进去，对「不在末端 / 已到 maxX」做对比，并把光标 warp 到屏幕右缘构造 location 固定、raw delta 非零的拖动；同样不需要辅助功能权限。
+`--self-test` 只跑纯逻辑（平移状态机、轴锁定、两轴惯性、按键捕获、迁移、滚轮零处理），不创建窗口，不需要辅助功能权限。`--pan-harness` 用透明测试窗口里的 `NSScrollView`，把 `PanMachine` 产生的真实水平/垂直事件直接投进去，对「不在末端 / 已到 maxX」做对比，并把光标 warp 到屏幕右缘构造 location 固定、raw delta 非零的拖动；还对比“自由 vs 自动轴锁定”的水平带抖动 y 漂移；同样不需要辅助功能权限。
 
 ## 首次授权
 
@@ -47,6 +47,7 @@ codesign -dv "Wheel Inertia.app"
 侧键平移（按住平移按键 + 拖动）
   平移按键 >        左/右/中/后退/前进/已探测的其他键号
   侧键灵敏度（两轴）> 0.5×–3.0×，默认 1.25×
+  轴锁定 >          自动（锁定主轴，默认） / 自由（两轴都发）
   平移方向反转     默认关，覆盖两轴
 ────────────
 恢复默认
@@ -95,6 +96,7 @@ defaults write local.wheel-inertia panButtonNumber -int 3
   - 关闭自然滚动：两轴自动反过来。
   - 「平移方向反转」再整体反相，覆盖两轴，默认关。
 - 每次按下平移按键时会重新读取自然滚动设置；在系统设置里切换后，下一次按住即生效。
+- **轴锁定（默认自动）**：手势开始累计到 6 pt 时，比较累计 `|dx|`/`|dy|` 锁定主轴；锁定前不发送，锁定后次轴一律发 0（不是缩小）。次轴每个事件都超过主轴 1.5 倍、连续 3 个事件才切换主轴；45° 不会来回翻。选“自由”则恢复两轴都发。
 
 ## 诊断：侧键平移到底发没发、Finder 收没收到
 
@@ -104,7 +106,7 @@ defaults write local.wheel-inertia panButtonNumber -int 3
 pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'; open "Wheel Inertia.app" --args --debug-pan; tail -f /tmp/wheel-inertia-debug-pan.log
 ```
 
-- 首行打印 `ax=` / `post=` / `natural=` / 平移按键和灵敏度；先确认 `ax=true` 且 `post=true`（没有就去菜单授权；ad-hoc 重建后授权可能失效）。
+- 首行打印 `ax=` / `post=` / `natural=` / `axisLock=` / 平移按键和灵敏度；先确认 `ax=true` 且 `post=true`（没有就去菜单授权；ad-hoc 重建后授权可能失效）。
 - 拖动时打印光标 `point=(x,y)` 与 `raw=(x,y)`（`kCGMouseEventDeltaX/Y` 原始相对位移）、`action ... pixels=`、实际发出的 `emit gesture ... point1= point2= scrollPhase=`，以及被吞的 `swallow down/up/drag button=`。
 - 在 Finder 列视图末端复现时，日志能直接分开：
   - 有 `emit gesture axis=horizontal ... point2=负`（自然=0 右拖）但 Finder 不动 → 事件已发，末端边界；
@@ -121,6 +123,8 @@ pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'; open "Wheel Inertia.ap
 
 还会把光标 warp 到屏幕右缘，构造 `location=1919, raw delta=8` 的连续拖动：旧的纯位置差路径 0 动作，raw 路径 6 帧累计 48，`NSScrollView` 首帧 1000→1008；用来防止「边缘位置不动 → dx=0」回归。
 
+同一复现台做水平拖动带 3 pt 竖向抖动：自由档 `bounds.origin.y` 从 50 漂到 47，自动轴锁定后保持 50；用来防止次轴漂移回归。
+
 ## 物理模型（只作用于平移）
 
 - 直接拖动阶段用 `kCGScrollWheelEventScrollPhase`：`began → changed → ended`，每轴独立开始/结束。
@@ -128,6 +132,7 @@ pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'; open "Wheel Inertia.ap
   - 速度单位 **pt/ms**；指数衰减 `v ← v × rate^dt`，位移 `Δ = v × (rate^dt − 1) / ln(rate)`。
   - 标准 `0.998 /ms` / 快速 `0.990 /ms`；停止阈值默认 `0.005 pt/ms`；封顶默认 `8 pt/ms`。
   - 两个轴互不影响：哪个轴有速度就滑哪个，独立停止。
+  - 轴锁定“自动”时松手只沿当前锁定的轴启动惯性，次轴速度为 0；“自由”时两轴都启动。
 - 定时器只决定发事件节奏（约 120 Hz）；物理用真实 `CACurrentMediaTime` dt，60/120/240 Hz 总位移一致（自测验证）。
 
 参考（平移惯性，到 0.005 pt/ms 停止）：
@@ -145,12 +150,13 @@ pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'; open "Wheel Inertia.ap
 2. 菜单「平移按键 > 学习/捕获」，按一下你想用的键（例如后退键）。
 3. 按住该键，向上/下/左/右拖动：
    - 自然滚动开启时方向跟手（向上拖=内容上移/视口下滚；向右拖=内容右移/视口左滚）；
-   - 松手后两轴各自指数减速，哪轴有速度滑哪轴。
+   - 松手后：轴锁定“自动”只沿当前主轴指数减速；“自由”两轴各自减速。
 4. 在系统设置切换「自然滚动」，再按住拖动：方向应自动反过来。
 5. 打开「平移方向反转」：两轴方向同时反过来；再关掉恢复。
-6. 快速短按（不移动）：该按键的点击应被重放，例如后退键仍然后退。
-7. 按其他鼠标键（前进、中键等）：完全不受影响，也不会触发平移。
-8. 菜单关掉「启用侧键平移」：所有鼠标事件恢复原生行为，App 不再拦截。
+6. 打开「轴锁定」：默认自动，水平拖时不应带出竖向滚动；切到自由则两轴都发，和旧行为一致。
+7. 快速短按（不移动）：该按键的点击应被重放，例如后退键仍然后退。
+8. 按其他鼠标键（前进、中键等）：完全不受影响，也不会触发平移。
+9. 菜单关掉「启用侧键平移」：所有鼠标事件恢复原生行为，App 不再拦截。
 
 ## 已知坑
 
