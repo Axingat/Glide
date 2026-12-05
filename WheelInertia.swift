@@ -52,7 +52,7 @@ enum SystemSettings {
 
 /// 菜单「滚动速度」：同时缩放拖动位移与松手速度。
 enum ScrollSpeed {
-    static let choices: [Double] = [0.7, 1.0, 1.5]
+    static let choices: [Double] = [1.0, 0.7, 1.5]
     static let defaultValue = 1.0
 
     /// 旧档位吸附到最近的合法档；等距时取较小档。
@@ -1982,7 +1982,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         static let panSensitivity = "panSensitivity"
         static let panInvert = "panDirectionInvert"
         static let panButton = "panButtonNumber"
-        static let axisLock = "axisLockMode"
     }
 
     private struct AxisRuntime {
@@ -1995,10 +1994,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private enum MenuLayout {
         static let topLevelMain = ["启用平移", "滚动速度", "平移设置"]
-        static let panSettings = ["平移按键", "平移方向反转", "轴锁定"]
+        static let panSettings = ["平移按键", "方向反转"]
 
         static func toggleTitle(enabled: Bool, button: Int64) -> String {
-            "启用平移 \(enabled ? "✓" : "✗") 按键\(button)"
+            "\(enabled ? "●" : "○") 启用平移 \(enabled ? "✓" : "✗") 按键\(button)"
         }
     }
 
@@ -2011,7 +2010,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var panSensitivity = ScrollSpeed.defaultValue
     private var panInvert = PanConfig.defaultInvert
     private var panButtonNumber: Int64 = PanButtonMigration.defaultButton
-    private var axisLock = PanConfig.defaultAxisLock
 
     private var trusted = false
     private var tap: CFMachPort?
@@ -2045,9 +2043,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var menu: NSMenu!
     private var toggleMenuItem: NSMenuItem!
     private var speedMenu: NSMenu!
+    private var authItem: NSMenuItem!
+    private var panButtonRootItem: NSMenuItem!
     private var panButtonMenu: NSMenu!
     private var panInvertItem: NSMenuItem!
-    private var axisLockMenu: NSMenu!
+
+    private var trustActivationObserver: NSObjectProtocol?
+    var trustProbeOverride: (() -> Bool)?
+    var promptOverride: (() -> Void)?
+    var tapRebuildOverride: (() -> Void)?
+    private var didPromptThisLaunch = false
+    private(set) var tapRebuildCountForSelfTest = 0
+    private(set) var menuRefreshCountForSelfTest = 0
+
+    var axisLockForSelfTest: AxisLockMode { panMachine.config.axisLock }
 
     // MARK: 生命周期
 
@@ -2057,13 +2066,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Key.enabled: true,
             Key.panSensitivity: ScrollSpeed.defaultValue,
             Key.panInvert: PanConfig.defaultInvert,
-            Key.axisLock: PanConfig.defaultAxisLock.rawValue,
         ])
         loadSettings()
+        if !currentTrusted() {
+            promptAccessibilityOnce()
+        }
         setupStatusItem()
         startPermissionPolling()
         refreshEnvironment(force: true)
         installPrewarmObservers()
+        installTrustObserver()
         if DebugPan.enabled {
             let pan = panMachine.config
             DebugPan.log("config enabled=\(enabled) button=\(panButtonNumber) speed=\(panSensitivity) invert=\(panInvert) natural=\(pan.naturalScrolling) axisLock=\(pan.axisLock.rawValue) clickThreshold=\(pan.clickDistanceThreshold) tap=\(tap != nil) ax=\(AXIsProcessTrusted())")
@@ -2076,6 +2088,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
         }
         activationObserver = nil
+        if let trustActivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(trustActivationObserver)
+        }
+        trustActivationObserver = nil
         buttonCapture.cancel()
         cancelPan()
         stopAllInertia()
@@ -2101,15 +2117,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         panInvert = defaults.bool(forKey: Key.panInvert)
-        let axisLockRaw = defaults.string(forKey: Key.axisLock) ?? ""
-        if let mode = AxisLockMode(rawValue: axisLockRaw) {
-            axisLock = mode
-        } else if axisLockRaw == "auto" {
-            // 旧版的“自动”就是主导轴锁定，保留它的行为。
-            axisLock = .dominant
-        } else {
-            axisLock = PanConfig.defaultAxisLock
-        }
 
         panMachine.config = PanConfig(
             enabled: enabled,
@@ -2117,7 +2124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             sensitivity: panSensitivity,
             invert: panInvert,
             naturalScrolling: SystemSettings.isNaturalScrolling(),
-            axisLock: axisLock
+            axisLock: .target
         ).sanitized()
     }
 
@@ -2126,7 +2133,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         defaults.set(panSensitivity, forKey: Key.panSensitivity)
         defaults.set(panInvert, forKey: Key.panInvert)
         defaults.set(Int(panButtonNumber), forKey: Key.panButton)
-        defaults.set(axisLock.rawValue, forKey: Key.axisLock)
     }
 
     private func applyConfig() {
@@ -2139,7 +2145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             sensitivity: panSensitivity,
             invert: panInvert,
             naturalScrolling: SystemSettings.isNaturalScrolling(),
-            axisLock: axisLock
+            axisLock: .target
         ).sanitized()
     }
 
@@ -2280,6 +2286,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toggleMenuItem.target = self
         target.addItem(toggleMenuItem)
 
+        authItem = NSMenuItem(title: "辅助功能授权（未授权，点此请求…）",
+                               action: #selector(requestAccessibility),
+                               keyEquivalent: "")
+        authItem.target = self
+        target.addItem(authItem)
+
         let speedRoot = NSMenuItem(title: MenuLayout.topLevelMain[1],
                                     action: nil,
                                     keyEquivalent: "")
@@ -2297,12 +2309,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                   keyEquivalent: "")
         let panMenu = NSMenu(title: MenuLayout.topLevelMain[2])
 
-        let panButtonRoot = NSMenuItem(title: MenuLayout.panSettings[0],
+        panButtonRootItem = NSMenuItem(title: panButtonTitle(),
                                         action: nil,
                                         keyEquivalent: "")
-        panButtonMenu = NSMenu(title: MenuLayout.panSettings[0])
-        panButtonRoot.submenu = panButtonMenu
-        panMenu.addItem(panButtonRoot)
+        panButtonMenu = NSMenu(title: "平移按键")
+        panButtonRootItem.submenu = panButtonMenu
+        panMenu.addItem(panButtonRootItem)
         rebuildPanButtonMenu()
 
         panInvertItem = NSMenuItem(title: MenuLayout.panSettings[1],
@@ -2310,21 +2322,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                     keyEquivalent: "")
         panInvertItem.target = self
         panMenu.addItem(panInvertItem)
-
-        let axisLockRoot = NSMenuItem(title: MenuLayout.panSettings[2],
-                                       action: nil,
-                                       keyEquivalent: "")
-        axisLockMenu = NSMenu(title: MenuLayout.panSettings[2])
-        for mode in AxisLockMode.allCases {
-            let item = NSMenuItem(title: mode.title,
-                                  action: #selector(pickAxisLock(_:)),
-                                  keyEquivalent: "")
-            item.target = self
-            item.representedObject = mode.rawValue
-            axisLockMenu.addItem(item)
-        }
-        axisLockRoot.submenu = axisLockMenu
-        panMenu.addItem(axisLockRoot)
 
         panRoot.submenu = panMenu
         target.addItem(panRoot)
@@ -2362,15 +2359,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateMenu() {
         guard toggleMenuItem != nil else { return }
+        menuRefreshCountForSelfTest += 1
         toggleMenuItem.title = MenuLayout.toggleTitle(enabled: enabled,
                                                        button: panButtonNumber)
+        authItem?.isHidden = trusted
+        panButtonRootItem?.title = panButtonTitle()
         mark(speedMenu, value: panSensitivity)
-        markInt(panButtonMenu, value: panButtonNumber)
-        for item in axisLockMenu.items {
-            if let raw = item.representedObject as? String {
-                item.state = raw == axisLock.rawValue ? .on : .off
-            }
-        }
+        rebuildPanButtonMenu()
         panInvertItem.state = panInvert ? .on : .off
 
         let tooltip: String
@@ -2395,44 +2390,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func markInt(_ submenu: NSMenu, value: Int64) {
-        for item in submenu.items {
-            guard let number = item.representedObject as? NSNumber else { continue }
-            item.state = number.int64Value == value ? .on : .off
-        }
-    }
-
     func menuWillOpen(_ menu: NSMenu) {
         rebuildPanButtonMenu()
         updateMenu()
     }
 
+    private func panButtonTitle() -> String {
+        if panButtonNumber == 2 || panButtonNumber == 3 { return "平移按键" }
+        return "平移按键：其他键 \(panButtonNumber)"
+    }
+
     private func rebuildPanButtonMenu() {
         guard panButtonMenu != nil else { return }
         panButtonMenu.removeAllItems()
-        for button in PanButtonMigration.validRange {
-            panButtonMenu.addItem(intChoice(title: buttonLabel(button),
-                                            action: #selector(pickPanButton(_:)),
-                                            value: button))
-        }
-        panButtonMenu.addItem(.separator())
-        let learn = NSMenuItem(title: buttonCapture.isCapturing ? "等待按键…" : "学习/捕获按键…",
+
+        let back = intChoice(title: "后退键(3)",
+                             action: #selector(pickPanButton(_:)),
+                             value: 3)
+        back.state = panButtonNumber == 3 ? .on : .off
+        panButtonMenu.addItem(back)
+
+        let middle = intChoice(title: "中键(2)",
+                               action: #selector(pickPanButton(_:)),
+                               value: 2)
+        middle.state = panButtonNumber == 2 ? .on : .off
+        panButtonMenu.addItem(middle)
+
+        let learn = NSMenuItem(title: buttonCapture.isCapturing ? "等待按键…" : "学习其他键…",
                                action: #selector(learnPanButton),
                                keyEquivalent: "")
         learn.target = self
+        learn.state = (panButtonNumber != 2 && panButtonNumber != 3) ? .on : .off
         learn.isEnabled = trusted && tap != nil
         panButtonMenu.addItem(learn)
-    }
-
-    private func buttonLabel(_ button: Int64) -> String {
-        switch button {
-        case 0: return "左键 (0)"
-        case 1: return "右键 (1)"
-        case 2: return "中键 (2)"
-        case 3: return "后退 (3)"
-        case 4: return "前进 (4)"
-        default: return "其他键 \(button)"
-        }
     }
 
     // MARK: 菜单动作
@@ -2475,15 +2465,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateMenu()
     }
 
-    @objc private func pickAxisLock(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let mode = AxisLockMode(rawValue: raw) else { return }
-        axisLock = mode
-        applyConfig()
-        persistSettings()
-        updateMenu()
-    }
-
     @objc private func togglePanInvert() {
         panInvert.toggle()
         applyConfig()
@@ -2497,7 +2478,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panSensitivity = ScrollSpeed.defaultValue
         panInvert = PanConfig.defaultInvert
         panButtonNumber = PanButtonMigration.defaultButton
-        axisLock = PanConfig.defaultAxisLock
         applyConfig()
         persistSettings()
         stopAllInertia()
@@ -2519,8 +2499,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         permissionTimer = timer
     }
 
+    private func currentTrusted() -> Bool {
+        trustProbeOverride?() ?? AXIsProcessTrusted()
+    }
+
+    private func promptAccessibility() {
+        if let promptOverride {
+            promptOverride()
+            return
+        }
+        let options = [
+            kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true
+        ] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(options)
+    }
+
+    private func promptAccessibilityOnce() {
+        guard !currentTrusted(), !didPromptThisLaunch else { return }
+        didPromptThisLaunch = true
+        promptAccessibility()
+    }
+
+    private func openAccessibilitySettings() {
+        let candidates = [
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility",
+        ]
+        for string in candidates {
+            if let url = URL(string: string), NSWorkspace.shared.open(url) { break }
+        }
+    }
+
+    @objc private func requestAccessibility() {
+        promptAccessibility()
+        openAccessibilitySettings()
+    }
+
+    private func installTrustObserver() {
+        trustActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refreshEnvironment()
+        }
+    }
+
     private func refreshEnvironment(force: Bool = false) {
-        let nowTrusted = AXIsProcessTrusted()
+        let nowTrusted = currentTrusted()
         let trustChanged = nowTrusted != trusted
         trusted = nowTrusted
 
@@ -2530,7 +2556,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             stopAllInertia()
             if tap != nil { destroyTap() }
         } else if enabled {
-            if tap == nil { createTap() }
+            if tap == nil {
+                tapRebuildCountForSelfTest += 1
+                if let tapRebuildOverride {
+                    tapRebuildOverride()
+                } else {
+                    createTap()
+                }
+            }
         } else {
             buttonCapture.cancel()
             cancelPan()
@@ -2541,6 +2574,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if trustChanged || force {
             updateMenu()
         }
+    }
+
+    func refreshEnvironmentForSelfTest() {
+        refreshEnvironment(force: true)
+    }
+
+    func promptAccessibilityOnceForSelfTest() {
+        promptAccessibilityOnce()
+    }
+
+    func setPanButtonForSelfTest(_ button: Int64) {
+        panButtonNumber = PanButtonMigration.clamp(button)
+        updateMenu()
     }
 
     private func createTap() {
@@ -4515,39 +4561,92 @@ enum SelfTest {
     }
 
     private static func testMenuAndStorage(_ harness: inout Harness) {
-        print("\n[菜单/存储] 3 项菜单 / 遗留键 / 速度吸附")
+        print("\n[菜单/存储] 授权项 / 顶层顺序 / 子菜单≤3 / 默认值 / 遗留键")
 
         let delegate = AppDelegate()
+        delegate.trustProbeOverride = { false }
         let menu = delegate.menuTreeForSelfTest()
-        let content = menu.items.filter { !$0.isSeparatorItem }
-        let mains = Array(content.prefix(3))
-        harness.check(mains.count == 3 &&
-                      mains[0].title.hasPrefix("启用平移") &&
-                      mains[1].title == "滚动速度" &&
-                      mains[2].title == "平移设置" &&
-                      mains.allSatisfy { $0.isEnabled },
-                      "顶层主项恰好 3 个、无禁用表头",
-                      mains.map { $0.title }.joined(separator: " / "))
-        harness.check(mains[0].title.contains("按键3") && mains[0].title.contains("✓"),
-                      "启用平移标题含状态与按键号",
-                      mains[0].title)
+        let visible = menu.items.filter { !$0.isSeparatorItem && !$0.isHidden }
+        let titles = visible.map { $0.title }
+        harness.check(titles.count == 6 &&
+                      titles[0].hasPrefix("● 启用平移 ✓ 按键3") &&
+                      titles[1] == "辅助功能授权（未授权，点此请求…）" &&
+                      titles[2] == "滚动速度" &&
+                      titles[3] == "平移设置" &&
+                      titles[4] == "恢复默认" &&
+                      titles[5] == "退出 Wheel Inertia",
+                      "顶层顺序与未授权菜单一致",
+                      titles.joined(separator: " / "))
+        harness.check(visible.prefix(4).allSatisfy { $0.isEnabled },
+                      "顶层无禁用表头")
 
-        let panSettings = mains[2].submenu
-        harness.check(panSettings?.items.map { $0.title } ==
-                        ["平移按键", "平移方向反转", "轴锁定"] &&
-                      panSettings?.items.count == 3,
-                      "平移设置下恰好 3 项")
-        let speedTitles = mains[1].submenu?.items.map { $0.title } ?? []
-        harness.check(speedTitles == ["0.7×", "1.0×", "1.5×"],
-                      "滚动速度档位 0.7/1.0/1.5",
+        let speed = visible[2].submenu
+        let speedTitles = speed?.items.map { $0.title } ?? []
+        harness.check(speedTitles == ["1.0×", "0.7×", "1.5×"] &&
+                      speed?.items.first?.state == .on,
+                      "滚动速度 1.0×/0.7×/1.5×，默认 1.0× 选中",
                       speedTitles.joined(separator: ","))
-        let buttonItems = panSettings?.items.first?.submenu?.items.filter {
-            !$0.isSeparatorItem
-        } ?? []
-        harness.check(buttonItems.count == 33 &&
-                      buttonItems.last?.title == "学习/捕获按键…",
-                      "平移按键 0..31 + 学习/捕获",
-                      "count=\(buttonItems.count)")
+
+        let pan = visible[3].submenu
+        let panTitles = pan?.items.map { $0.title } ?? []
+        harness.check(panTitles == ["平移按键", "方向反转"] &&
+                      pan?.items.last?.state == .off,
+                      "平移设置两项，默认反转关",
+                      panTitles.joined(separator: " / "))
+
+        let buttons = pan?.items.first?.submenu
+        let buttonTitles = buttons?.items.map { $0.title } ?? []
+        harness.check(buttonTitles == ["后退键(3)", "中键(2)", "学习其他键…"] &&
+                      buttons?.items.first?.state == .on,
+                      "平移按键 3 项，默认后退键(3) 选中",
+                      buttonTitles.joined(separator: " / "))
+        harness.check(panTitles.allSatisfy { !$0.contains("轴锁定") } &&
+                      delegate.axisLockForSelfTest == .target,
+                      "无轴锁定菜单，内部策略恒按目标")
+
+        delegate.setPanButtonForSelfTest(8)
+        let customTitle = pan?.items.first?.title ?? ""
+        let customButtons = pan?.items.first?.submenu?.items ?? []
+        harness.check(customTitle == "平移按键：其他键 8" &&
+                      customButtons.last?.state == .on &&
+                      customButtons.first?.state == .off,
+                      "学习其他键后父项显示其他键 8，学习项选中",
+                      customTitle)
+        delegate.setPanButtonForSelfTest(3)
+
+        let submenuCounts = [speed?.items.count ?? 0,
+                             pan?.items.count ?? 0,
+                             buttons?.items.count ?? 0]
+        harness.check(submenuCounts.allSatisfy { $0 <= 3 },
+                      "每个子菜单 ≤3 项",
+                      "counts=\(submenuCounts)")
+
+        // 授权项：false→true 后隐藏，并触发 tap 重建与菜单刷新。
+        let auth = menu.items.first { $0.title.hasPrefix("辅助功能授权") }
+        harness.check(auth != nil && auth?.isHidden == false,
+                      "未授权时显示授权项")
+        var promptCount = 0
+        delegate.promptOverride = { promptCount += 1 }
+        delegate.promptAccessibilityOnceForSelfTest()
+        delegate.promptAccessibilityOnceForSelfTest()
+        harness.check(promptCount == 1,
+                      "启动授权请求只弹一次", "count=\(promptCount)")
+
+        var tapCalls = 0
+        delegate.tapRebuildOverride = { tapCalls += 1 }
+        let tapBefore = delegate.tapRebuildCountForSelfTest
+        let menuBefore = delegate.menuRefreshCountForSelfTest
+        delegate.trustProbeOverride = { true }
+        delegate.refreshEnvironmentForSelfTest()
+        let visibleAfter = menu.items.filter { !$0.isSeparatorItem && !$0.isHidden }
+        harness.check(tapCalls == 1 &&
+                      delegate.tapRebuildCountForSelfTest == tapBefore + 1 &&
+                      delegate.menuRefreshCountForSelfTest > menuBefore &&
+                      auth?.isHidden == true &&
+                      visibleAfter.contains { $0.title == "滚动速度" } &&
+                      !visibleAfter.contains { $0.title.hasPrefix("辅助功能授权") },
+                      "授权 false→true：tap 重建 + 菜单刷新 + 授权项隐藏",
+                      "tap=\(tapCalls) menu=\(delegate.menuRefreshCountForSelfTest - menuBefore)")
 
         let suite = "local.wheel-inertia.selftest.\(UUID().uuidString)"
         guard let d = UserDefaults(suiteName: suite) else {
@@ -4567,9 +4666,9 @@ enum SelfTest {
                       "panButtonNumber/panSensitivity/settingsVersion 保留")
         d.removePersistentDomain(forName: suite)
 
-        harness.check(ScrollSpeed.choices == [0.7, 1.0, 1.5] &&
+        harness.check(ScrollSpeed.choices == [1.0, 0.7, 1.5] &&
                       ScrollSpeed.defaultValue == 1.0,
-                      "滚动速度常量")
+                      "滚动速度常量与菜单顺序")
         harness.check(ScrollSpeed.snapped(2.0) == 1.5 && ScrollSpeed.snapped(0.5) == 0.7,
                       "旧灵敏度 2.0→1.5、0.5→0.7")
         let c = InertiaConfig()
@@ -4626,7 +4725,7 @@ enum SelfTest {
                       },
                       "滚动速度对拖动位移线性",
                       "\(dragDeltas)")
-        let base = totals[1]
+        let base = totals[0]
         harness.check(zip(totals, ScrollSpeed.choices).allSatisfy {
                           base > 0 && abs($0 / base - $1) < 0.01
                       },
