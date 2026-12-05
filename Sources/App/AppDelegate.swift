@@ -109,6 +109,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var copyPasteMenu: NSMenu!
     private var zoomRootItem: NSMenuItem!
     private var zoomMenu: NSMenu!
+    private var zoomStepMenu: NSMenu!
     private var authItem: NSMenuItem!
     private var panButtonRootItem: NSMenuItem!
     private var panButtonMenu: NSMenu!
@@ -222,6 +223,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func loadSettings() {
         settings = settingsStore.load()
         settings = settings.sanitized()
+        zoomEngine.stepPerGrid = settings.zoomStep
 
         let config = InertiaConfig().sanitized()
         verticalAxis.engine.config = config
@@ -422,6 +424,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.representedObject = mode.rawValue
             zoomMenu.addItem(item)
         }
+        let stepRoot = NSMenuItem(title: "步长", action: nil, keyEquivalent: "")
+        zoomStepMenu = NSMenu(title: "步长")
+        for step in ZoomStepConfig.choices {
+            let item = NSMenuItem(title: ZoomStepConfig.title(step),
+                                  action: #selector(pickZoomStep(_:)),
+                                  keyEquivalent: "")
+            item.target = self
+            item.representedObject = NSNumber(value: step)
+            zoomStepMenu.addItem(item)
+        }
+        stepRoot.submenu = zoomStepMenu
+        zoomMenu.addItem(stepRoot)
         zoomRootItem.submenu = zoomMenu
         target.addItem(zoomRootItem)
 
@@ -467,6 +481,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         mark(speedMenu, value: panSensitivity)
         markCopyPaste()
         markZoomMode()
+        markZoomStep()
         rebuildPanButtonMenu()
 
         let tooltip: String
@@ -504,6 +519,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let raw = item.representedObject as? String,
                   let mode = ZoomMode(rawValue: raw) else { continue }
             item.state = mode == settings.zoomMode ? .on : .off
+        }
+    }
+
+    private func markZoomStep() {
+        guard let zoomStepMenu else { return }
+        for item in zoomStepMenu.items {
+            guard let number = item.representedObject as? NSNumber else { continue }
+            item.state = abs(number.doubleValue - settings.zoomStep) < 1e-9 ? .on : .off
         }
     }
 
@@ -568,6 +591,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let raw = sender.representedObject as? String,
               let mode = ZoomMode(rawValue: raw) else { return }
         setZoomMode(mode)
+    }
+
+    @objc private func pickZoomStep(_ sender: NSMenuItem) {
+        guard let value = (sender.representedObject as? NSNumber)?.doubleValue else { return }
+        setZoomStep(value)
     }
 
     @objc private func pickCopyPaste(_ sender: NSMenuItem) {
@@ -659,6 +687,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         triggerBinding = .defaultBinding
         copyPasteEnabled = true
         settings.zoomMode = .pinch
+        settings.zoomStep = ZoomStepConfig.defaultValue
+        zoomEngine.stepPerGrid = settings.zoomStep
         cancelLongPress()
         middlePasteSwallowUp = false
         applyConfig()
@@ -1276,13 +1306,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func zoomWheelPoints(_ event: CGEvent) -> Double {
-        let continuous = event.getIntegerValueField(.scrollWheelEventIsContinuous)
+        let continuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
         let line = Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis1))
         let point = Double(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1))
-        if continuous == 0 {
-            return line * ZoomEngine.pointsPerDetent
-        }
-        return point != 0 ? point : line * ZoomEngine.pointsPerDetent
+        return ZoomGrid.wheelPoints(continuous: continuous,
+                                    lineDelta: line,
+                                    pointDelta: point)
     }
 
     private func handleZoomScroll(_ event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -1298,7 +1327,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             startZoomTimerIfNeeded()
             return nil
         case .commandScroll:
-            guard let commandEvent = CommandScrollZoom.post(points: points) else {
+            let scaled = points * (settings.zoomStep / ZoomStepConfig.defaultValue)
+            guard let commandEvent = CommandScrollZoom.post(points: scaled) else {
                 return Unmanaged.passUnretained(event)
             }
             lastCommandScrollForTesting = commandEvent
@@ -1313,6 +1343,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func setZoomMode(_ mode: ZoomMode) {
         settings.zoomMode = mode
         DebugZoom.log("zoom mode -> \(mode.rawValue)")
+        stopZoom()
+        persistSettings()
+        updateMenu()
+    }
+
+    private func setZoomStep(_ value: Double) {
+        settings.zoomStep = ZoomStepConfig.snapped(value)
+        zoomEngine.stepPerGrid = settings.zoomStep
         stopZoom()
         persistSettings()
         updateMenu()

@@ -85,6 +85,8 @@ enum SelfTest {
         testZoomAccumulation(&harness)
         testZoomFrameCap(&harness)
         testZoomEndedAfterIdle(&harness)
+        testZoomStepPresets(&harness)
+        testZoomGridConversion(&harness)
         testWheelPassThroughWhenTriggerUp(&harness)
         testWheelSwallowedWhenTriggerDown(&harness)
         testSyntheticZoomNotSwallowed(&harness)
@@ -448,13 +450,10 @@ enum SelfTest {
 
     private static func testZoomAccumulation(_ harness: inout Harness) {
         print("\n[缩放] 累积 / 相位")
-        harness.check(abs(ZoomEngine.magnificationPerPoint - 0.0016) < 1e-12 &&
-                      abs(ZoomEngine.pointsPerDetent * ZoomEngine.magnificationPerPoint - 0.05) < 1e-12,
-                      "一格 31.25pt × 0.0016 = 0.05")
         var engine = ZoomEngine()
-        let first = engine.consume(wheelPoints: ZoomEngine.pointsPerDetent, at: 0)
-        let second = engine.consume(wheelPoints: ZoomEngine.pointsPerDetent, at: 0.002)
-        let third = engine.consume(wheelPoints: ZoomEngine.pointsPerDetent, at: 0.004)
+        let first = engine.consume(wheelPoints: ZoomEngine.pointsPerGrid, at: 0)
+        let second = engine.consume(wheelPoints: ZoomEngine.pointsPerGrid, at: 0.002)
+        let third = engine.consume(wheelPoints: ZoomEngine.pointsPerGrid, at: 0.004)
         let tick = engine.tick(at: 0.008)
         let frames = first + second + third + tick
         harness.check(abs((first.first?.magnification ?? 0) - 0.05) < 1e-9,
@@ -470,7 +469,7 @@ enum SelfTest {
     private static func testZoomFrameCap(_ harness: inout Harness) {
         print("\n[缩放] 单帧封顶 0.25")
         var engine = ZoomEngine()
-        let first = engine.consume(wheelPoints: ZoomEngine.pointsPerDetent * 10, at: 0)
+        let first = engine.consume(wheelPoints: ZoomEngine.pointsPerGrid * 10, at: 0)
         var total = first.reduce(0) { $0 + $1.magnification }
         var frames = first
         for i in 1...10 {
@@ -486,10 +485,42 @@ enum SelfTest {
                       "total=\(total)")
     }
 
+    private static func testZoomStepPresets(_ harness: inout Harness) {
+        print("\n[缩放步长] 3% / 5% / 10%，封顶 3×step")
+        for step in ZoomStepConfig.choices {
+            var positive = ZoomEngine(stepPerGrid: step)
+            let plus = positive.consume(wheelPoints: ZoomEngine.pointsPerGrid, at: 0)
+            var negative = ZoomEngine(stepPerGrid: step)
+            let minus = negative.consume(wheelPoints: -ZoomEngine.pointsPerGrid, at: 0)
+            harness.check(abs((plus.first?.magnification ?? 0) - step) < 1e-9 &&
+                          abs((minus.first?.magnification ?? 0) + step) < 1e-9,
+                          "步长 \(Int(step * 100))%：一格 → ±\(step)",
+                          "plus=\(String(describing: plus.first)) minus=\(String(describing: minus.first))")
+        }
+        var fast = ZoomEngine(stepPerGrid: 0.10)
+        let capped = fast.consume(wheelPoints: ZoomEngine.pointsPerGrid * 10, at: 0)
+        harness.check(abs((capped.first?.magnification ?? 0) - 0.30) < 1e-9,
+                      "10% 档单帧封顶 = 3 × 0.10 = 0.30",
+                      "\(String(describing: capped.first))")
+    }
+
+    private static func testZoomGridConversion(_ harness: inout Harness) {
+        print("\n[缩放格数] 非连续 1 格 / 连续 points÷60")
+        harness.check(ZoomGrid.grids(continuous: false, lineDelta: 5, pointDelta: 0) == 1 &&
+                      ZoomGrid.grids(continuous: false, lineDelta: -5, pointDelta: 0) == -1,
+                      "非连续事件无论 |delta| 都算 ±1 格")
+        harness.check(abs(ZoomGrid.grids(continuous: true,
+                                         lineDelta: 0, pointDelta: 30) - 0.5) < 1e-9,
+                      "连续事件 30pt → 0.5 格")
+        harness.check(abs(ZoomGrid.grids(continuous: true,
+                                         lineDelta: 0, pointDelta: -90) + 1.5) < 1e-9,
+                      "连续事件 -90pt → -1.5 格")
+    }
+
     private static func testZoomEndedAfterIdle(_ harness: inout Harness) {
         print("\n[缩放] 停 100ms 发 ended")
         var engine = ZoomEngine()
-        let began = engine.consume(wheelPoints: ZoomEngine.pointsPerDetent, at: 0)
+        let began = engine.consume(wheelPoints: ZoomEngine.pointsPerGrid, at: 0)
         let beforeIdle = engine.flush(at: 0.099)
         let ended = engine.flush(at: 0.100)
         let repeatFlush = engine.flush(at: 0.200)
@@ -640,7 +671,7 @@ enum SelfTest {
     }
 
     private static func testZoomMenuStructure(_ harness: inout Harness) {
-        print("\n[缩放菜单] 两项 / 默认捏合")
+        print("\n[缩放菜单] 模式 2 项 + 步长 3 项 / 默认捏合")
         let delegate = AppDelegate()
         delegate.trustProbeOverride = { false }
         let menu = delegate.menuTreeForTesting()
@@ -648,16 +679,21 @@ enum SelfTest {
             harness.check(false, "顶层含缩放")
             return
         }
-        let titles = zoom.submenu?.items.map(\.title) ?? []
-        harness.check(titles == ["捏合", "⌘+滚轮"] && zoom.submenu?.items.count == 2,
-                      "缩放子菜单 2 项：捏合 / ⌘+滚轮",
+        let items = zoom.submenu?.items ?? []
+        let titles = items.map(\.title)
+        harness.check(titles == ["捏合", "⌘+滚轮", "步长"] && items.count == 3,
+                      "缩放子菜单 3 项：捏合 / ⌘+滚轮 / 步长",
                       titles.joined(separator: " / "))
-        harness.check(zoom.submenu?.items.first?.state == .on &&
-                      zoom.submenu?.items.last?.state == .off,
+        harness.check(items.first?.state == .on && items[1].state == .off,
                       "默认勾选捏合")
+        let stepTitles = items.last?.submenu?.items.map(\.title) ?? []
+        harness.check(stepTitles == ["细 3%", "标准 5%", "快 10%"] &&
+                      items.last?.submenu?.items.count == 3 &&
+                      items.last?.submenu?.items[1].state == .on,
+                      "步长 3 项、默认标准 5%",
+                      stepTitles.joined(separator: " / "))
         delegate.setZoomModeForTesting(.commandScroll)
-        harness.check(zoom.submenu?.items.first?.state == .off &&
-                      zoom.submenu?.items.last?.state == .on,
+        harness.check(items.first?.state == .off && items[1].state == .on,
                       "切换 ⌘+滚轮 后勾选更新")
     }
 
@@ -665,6 +701,8 @@ enum SelfTest {
         print("\n[缩放设置] 默认 / 持久化 / 旧 JSON 缺键")
         harness.check(Settings().zoomMode == .pinch,
                       "默认 zoomMode = pinch")
+        harness.check(abs(Settings().zoomStep - 0.05) < 1e-12,
+                      "默认 zoomStep = 0.05")
         let suite = "local.glide.zoom.selftest.\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suite) else {
             harness.check(false, "能创建缩放设置测试域")
@@ -672,17 +710,20 @@ enum SelfTest {
         }
         var settings = Settings()
         settings.zoomMode = .commandScroll
+        settings.zoomStep = 0.10
         let store = SettingsStore(defaults: defaults)
         store.save(settings)
-        harness.check(SettingsStore(defaults: defaults).load().zoomMode == .commandScroll,
+        let loaded = SettingsStore(defaults: defaults).load()
+        harness.check(loaded.zoomMode == .commandScroll && abs(loaded.zoomStep - 0.10) < 1e-12,
                       "写读一致")
 
         let oldJSON = """
         {"enabled":true,"panSensitivity":1.0,"triggerKind":"mouse",        "triggerButtonNumber":1,"triggerKeyCode":0,"triggerModifiers":0,        "copyPasteEnabled":true}
         """.data(using: .utf8)!
         let decoded = try? JSONDecoder().decode(Settings.self, from: oldJSON)
-        harness.check(decoded?.zoomMode == .pinch,
-                      "旧配置缺 zoomMode → 默认 pinch")
+        harness.check(decoded?.zoomMode == .pinch &&
+                      abs((decoded?.zoomStep ?? 0) - 0.05) < 1e-12,
+                      "旧配置缺 zoomMode/zoomStep → 默认 pinch / 0.05")
         defaults.removePersistentDomain(forName: suite)
     }
 

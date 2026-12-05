@@ -5,6 +5,29 @@ enum ZoomMode: String, Codable, CaseIterable {
     case commandScroll
 }
 
+enum ZoomStepConfig {
+    static let choices: [Double] = [0.03, 0.05, 0.10]
+    static let defaultValue = 0.05
+
+    static func title(_ value: Double) -> String {
+        switch value {
+        case 0.03: return "细 3%"
+        case 0.05: return "标准 5%"
+        case 0.10: return "快 10%"
+        default: return String(format: "%.0f%%", value * 100)
+        }
+    }
+
+    static func snapped(_ value: Double) -> Double {
+        guard value.isFinite else { return defaultValue }
+        var best = choices[0]
+        for choice in choices.dropFirst() {
+            if abs(choice - value) < abs(best - value) { best = choice }
+        }
+        return best
+    }
+}
+
 struct Settings: Codable, Equatable {
     var enabled = true
     var panSensitivity = ScrollSpeed.defaultValue
@@ -14,10 +37,11 @@ struct Settings: Codable, Equatable {
     var triggerModifiers: UInt64 = 0
     var copyPasteEnabled = true
     var zoomMode: ZoomMode = .pinch
+    var zoomStep = ZoomStepConfig.defaultValue
 
     private enum CodingKeys: String, CodingKey {
         case enabled, panSensitivity, triggerKind, triggerButtonNumber,
-             triggerKeyCode, triggerModifiers, copyPasteEnabled, zoomMode
+             triggerKeyCode, triggerModifiers, copyPasteEnabled, zoomMode, zoomStep
     }
 
     init() {}
@@ -33,6 +57,9 @@ struct Settings: Codable, Equatable {
         triggerModifiers = try c.decodeIfPresent(UInt64.self, forKey: .triggerModifiers) ?? 0
         copyPasteEnabled = try c.decodeIfPresent(Bool.self, forKey: .copyPasteEnabled) ?? true
         zoomMode = try c.decodeIfPresent(ZoomMode.self, forKey: .zoomMode) ?? .pinch
+        zoomStep = ZoomStepConfig.snapped(
+            try c.decodeIfPresent(Double.self, forKey: .zoomStep)
+                ?? ZoomStepConfig.defaultValue)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -45,6 +72,7 @@ struct Settings: Codable, Equatable {
         try c.encode(triggerModifiers, forKey: .triggerModifiers)
         try c.encode(copyPasteEnabled, forKey: .copyPasteEnabled)
         try c.encode(zoomMode, forKey: .zoomMode)
+        try c.encode(zoomStep, forKey: .zoomStep)
     }
 
     static let obsoleteKeys = [
@@ -55,13 +83,14 @@ struct Settings: Codable, Equatable {
     static let migratedKeys = [
         "enabled", "panSensitivity", "panButtonNumber",
         "triggerButtonNumber", "triggerKind", "triggerKeyCode",
-        "triggerModifiers", "copyPasteEnabled", "settingsVersion",
+        "triggerModifiers", "copyPasteEnabled", "zoomStep", "settingsVersion",
     ] + obsoleteKeys
 
     func sanitized() -> Settings {
         var s = self
         s.panSensitivity = ScrollSpeed.snapped(s.panSensitivity)
         s.triggerButtonNumber = PanButtonMigration.clamp(s.triggerButtonNumber)
+        s.zoomStep = ZoomStepConfig.snapped(s.zoomStep)
         if s.triggerKind == .key && s.triggerKeyCode < 0 {
             s.triggerKind = .mouse
         }

@@ -7,20 +7,26 @@ struct ZoomFrame: Equatable {
 
 /// 滚轮位移 → 捏合 magnification；8ms 帧节奏，100ms 空闲 ended。
 struct ZoomEngine {
-    static let magnificationPerPoint = 0.0016
-    static let pointsPerDetent = 31.25
-    static let maxFrameMagnification = 0.25
+    static let pointsPerGrid = ZoomGrid.pointsPerGrid
+    static let defaultStep = 0.05
+    static let maxFrameFactor = 3.0
     static let frameInterval: TimeInterval = 0.008
     static let idleTimeout: TimeInterval = 0.100
 
+    var stepPerGrid: Double
     private var pending = 0.0
     private var lastInput: TimeInterval = 0
     private var lastEmit: TimeInterval?
     private(set) var isActive = false
 
+    init(stepPerGrid: Double = ZoomStepConfig.defaultValue) {
+        self.stepPerGrid = ZoomStepConfig.snapped(stepPerGrid)
+    }
+
     mutating func consume(wheelPoints: Double, at now: TimeInterval) -> [ZoomFrame] {
         lastInput = now
-        pending += wheelPoints * Self.magnificationPerPoint
+        let grids = wheelPoints / Self.pointsPerGrid
+        pending += grids * stepPerGrid
         return emitDue(now)
     }
 
@@ -51,8 +57,8 @@ struct ZoomEngine {
         if isActive, let lastEmit, now - lastEmit < Self.frameInterval {
             return []
         }
-        let magnitude = max(-Self.maxFrameMagnification,
-                            min(Self.maxFrameMagnification, pending))
+        let cap = Self.maxFrameFactor * stepPerGrid
+        let magnitude = max(-cap, min(cap, pending))
         pending -= magnitude
         let phase: ZoomPhase = isActive ? .changed : .began
         isActive = true
