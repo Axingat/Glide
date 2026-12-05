@@ -88,6 +88,7 @@ enum SelfTest {
         testWheelPassThroughWhenTriggerUp(&harness)
         testWheelSwallowedWhenTriggerDown(&harness)
         testSyntheticZoomNotSwallowed(&harness)
+        testZoomFixedToRightButton(&harness)
         testCommandScrollShape(&harness)
         testCommandScrollModeGate(&harness)
         testZoomMenuStructure(&harness)
@@ -576,6 +577,27 @@ enum SelfTest {
                                   wheel3: 0) else { return nil }
         event.setIntegerValueField(.scrollWheelEventIsContinuous, value: continuous)
         return event
+    }
+
+    private static func testZoomFixedToRightButton(_ harness: inout Harness) {
+        print("\n[缩放门控] 固定右键，不跟随平移触发键")
+        let delegate = AppDelegate()
+        delegate.suppressOutputForTesting = true
+        delegate.suppressPersistenceForTesting = true
+        delegate.setTriggerBindingForTesting(
+            TriggerBinding(kind: .mouse, buttonNumber: 3, keyCode: 0, modifiers: 0))
+        let down = CGEvent(mouseEventSource: nil, mouseType: .rightMouseDown,
+                           mouseCursorPosition: .zero, mouseButton: .right)!
+        down.setIntegerValueField(.mouseEventButtonNumber, value: 1)
+        _ = delegate.handle(event: down)
+        guard let event = wheelEvent(lines: 1, continuous: 0) else {
+            harness.check(false, "能创建滚轮事件")
+            return
+        }
+        harness.check(delegate.handle(event: event) == nil &&
+                      delegate.zoomFrameCountForTesting == 1,
+                      "触发键改成后退3后，右键+滚轮仍缩放")
+        delegate.resetForTesting()
     }
 
     private static func testCommandScrollShape(_ harness: inout Harness) {

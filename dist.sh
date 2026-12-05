@@ -51,7 +51,6 @@ echo "==> 回填 cask"
 path, version, sha = ARGV
 text = File.read(path)
 text.sub!(/^  version ".*"$/) { "  version \"#{version}\"" }
-text.sub!(/^  url ".*"$/) { "  url \"https://example.com/Glide-#{version}.zip\" # 发布时替换为真实 URL" }
 text.sub!(/^  sha256 ".*"$/) { "  sha256 \"#{sha}\"" }
 File.write(path, text)
 ' "${CASK}" "${VERSION}" "${ZIP_SHA}"
