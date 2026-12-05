@@ -628,6 +628,201 @@ enum SyntheticScroll {
     }
 }
 
+/// --debug-pan：只写日志，不改变任何事件处理。
+enum DebugPan {
+    static let enabled = CommandLine.arguments.contains("--debug-pan")
+    static let path = "/tmp/wheel-inertia-debug-pan.log"
+    private static var handle: FileHandle?
+
+    static func start() {
+        guard enabled else { return }
+        setbuf(stdout, nil)
+        try? "".write(toFile: path, atomically: true, encoding: .utf8)
+        handle = FileHandle(forWritingAtPath: path)
+        log("=== Wheel Inertia --debug-pan ===")
+        log("pid=\(getpid()) ax=\(AXIsProcessTrusted()) post=\(CGPreflightPostEventAccess()) natural=\(SystemSettings.isNaturalScrolling())")
+    }
+
+    static func log(_ message: String) {
+        guard enabled else { return }
+        let line = String(format: "%.3f %@", Date().timeIntervalSince1970, message)
+        print(line)
+        if let data = (line + "\n").data(using: .utf8) {
+            handle?.write(data)
+        }
+    }
+}
+
+/// --pan-harness：把 PanMachine 产生的真实水平事件投给 NSScrollView，
+/// 对比「不在末端」与「在 maxX」的位移；不需要辅助功能权限。
+enum PanHarness {
+    private static let contentWidth: CGFloat = 4000
+    private static let clipWidth: CGFloat = 300
+    private static let maxX: CGFloat = contentWidth - clipWidth
+
+    private struct CaseResult {
+        let name: String
+        let startX: CGFloat
+        let before: CGFloat
+        let endX: CGFloat
+        let actionDelta: Double
+        let actionPhase: GesturePhase
+        let fieldAxis1: Int64
+        let fieldAxis2: Int64
+        let isContinuous: Int64
+        let scrollPhase: Int64
+    }
+
+    private static func makeScrollView() -> (NSWindow, NSScrollView) {
+        let window = NSWindow(contentRect: NSRect(x: 100, y: 100,
+                                                  width: clipWidth, height: 300),
+                              styleMask: [.borderless],
+                              backing: .buffered,
+                              defer: false)
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0,
+                                                 width: clipWidth, height: 300))
+        scroll.hasHorizontalScroller = true
+        scroll.hasVerticalScroller = false
+        scroll.horizontalScrollElasticity = .automatic
+        scroll.documentView = NSView(frame: NSRect(x: 0, y: 0,
+                                                   width: contentWidth, height: 400))
+        window.contentView = scroll
+        window.orderFront(nil)
+        return (window, scroll)
+    }
+
+    private static func runCase(name: String,
+                                startX: CGFloat,
+                                natural: Bool,
+                                dx: CGFloat) -> CaseResult? {
+        var machine = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                    invert: false,
+                                                    naturalScrolling: natural))
+        _ = machine.mouseDown(button: 3,
+                              at: NSPoint(x: 500, y: 500),
+                              timestamp: 1000)
+        let actions = machine.mouseMoved(to: NSPoint(x: 500 + dx, y: 500),
+                                         timestamp: 1000.02)
+        guard let action = actions.first(where: {
+            if case .scroll(let axis, _, _) = $0 { return axis == .horizontal }
+            return false
+        }), case let .scroll(_, delta, phase) = action else {
+            return nil
+        }
+        guard let cg = SyntheticScroll.gestureEvent(axis: .horizontal,
+                                                     deltaPoints: Int(delta.rounded()),
+                                                     phase: phase),
+              let event = NSEvent(cgEvent: cg) else {
+            return nil
+        }
+
+        let (window, scroll) = makeScrollView()
+        defer { window.orderOut(nil) }
+        scroll.contentView.scroll(to: NSPoint(x: startX, y: 0))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        let before = scroll.contentView.bounds.origin.x
+        scroll.scrollWheel(with: event)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        let endX = scroll.contentView.bounds.origin.x
+
+        return CaseResult(
+            name: name,
+            startX: startX,
+            before: before,
+            endX: endX,
+            actionDelta: delta,
+            actionPhase: phase,
+            fieldAxis1: cg.getIntegerValueField(.scrollWheelEventPointDeltaAxis1),
+            fieldAxis2: cg.getIntegerValueField(.scrollWheelEventPointDeltaAxis2),
+            isContinuous: cg.getIntegerValueField(.scrollWheelEventIsContinuous),
+            scrollPhase: cg.getIntegerValueField(.scrollWheelEventScrollPhase)
+        )
+    }
+
+    static func runCLI() -> Bool {
+        let application = NSApplication.shared
+        application.setActivationPolicy(.accessory)
+        print("== Wheel Inertia pan harness ==")
+        print(String(format: "NSScrollView clip=%.0f content=%.0f maxX=%.0f; event=continuous axis2 + scrollPhase",
+                     clipWidth, contentWidth, maxX))
+
+        let cases: [(String, CGFloat, Bool, CGFloat)] = [
+            ("mid-right natural=0", 1000, false, 10),
+            ("mid-left  natural=0", 1000, false, -10),
+            ("max-right natural=0", 3700, false, 10),
+            ("max-left  natural=0", 3700, false, -10),
+            ("max-left  natural=1", 3700, true, -10),
+            ("max-right natural=1", 3700, true, 10),
+        ]
+
+        var results: [CaseResult] = []
+        for (name, start, natural, dx) in cases {
+            guard let result = runCase(name: name, startX: start,
+                                       natural: natural, dx: dx) else {
+                print("❌ \(name): 无法生成/投递事件")
+                return false
+            }
+            results.append(result)
+            print(String(format: "  %-22@ start=%.1f before=%.1f end=%.1f  actionΔ=%+.1f phase=%d  axis1=%lld axis2=%lld continuous=%lld scrollPhase=%lld",
+                         name as NSString, result.startX, result.before, result.endX,
+                         result.actionDelta, result.actionPhase.rawValue,
+                         result.fieldAxis1, result.fieldAxis2,
+                         result.isContinuous, result.scrollPhase))
+        }
+
+        guard let midRight = results.first(where: { $0.name == "mid-right natural=0" }),
+              let midLeft = results.first(where: { $0.name == "mid-left  natural=0" }),
+              let maxRight = results.first(where: { $0.name == "max-right natural=0" }),
+              let maxLeft = results.first(where: { $0.name == "max-left  natural=0" }),
+              let natural1Left = results.first(where: { $0.name == "max-left  natural=1" }),
+              let natural1Right = results.first(where: { $0.name == "max-right natural=1" }) else {
+            print("❌ 缺少用例")
+            return false
+        }
+
+        let checks: [(String, Bool, String)] = [
+            ("不在末端：右拖 → x 增大", midRight.endX > midRight.startX,
+             String(format: "%.1f → %.1f", midRight.startX, midRight.endX)),
+            ("不在末端：左拖 → x 减小", midLeft.endX < midLeft.startX,
+             String(format: "%.1f → %.1f", midLeft.startX, midLeft.endX)),
+            ("在 maxX：继续右拖 → 橡皮筋越界", maxRight.endX > maxX,
+             String(format: "%.1f → %.1f，越界 %+.1f", maxX, maxRight.endX, maxRight.endX - maxX)),
+            ("在 maxX：左拖 → 离开末端", maxLeft.endX < maxX,
+             String(format: "%.1f → %.1f", maxX, maxLeft.endX)),
+            ("natural=1：左拖在 maxX 越界", natural1Left.endX > maxX,
+             String(format: "%.1f → %.1f，越界 %+.1f", maxX, natural1Left.endX, natural1Left.endX - maxX)),
+            ("natural=1：右拖在 maxX 离开末端", natural1Right.endX < maxX,
+             String(format: "%.1f → %.1f", maxX, natural1Right.endX)),
+            ("发出的水平事件带连续/phase/pointDeltaAxis2", maxRight.isContinuous == 1 &&
+             maxRight.scrollPhase == GesturePhase.began.rawValue &&
+             maxRight.fieldAxis2 < 0 && maxRight.actionPhase == .began,
+             String(format: "continuous=%lld scrollPhase=%lld axis2=%lld actionPhase=%d",
+                    maxRight.isContinuous, maxRight.scrollPhase,
+                    maxRight.fieldAxis2, maxRight.actionPhase.rawValue)),
+            ("自然=0 右拖的 axis2 为负（向右滚）", maxRight.fieldAxis2 < 0,
+             "axis2=\(maxRight.fieldAxis2)"),
+            ("自然=0 左拖的 axis2 为正（向左滚）", maxLeft.fieldAxis2 > 0,
+             "axis2=\(maxLeft.fieldAxis2)"),
+        ]
+
+        var failed = 0
+        for (name, ok, detail) in checks {
+            print("\(ok ? "✅" : "❌") \(name) — \(detail)")
+            if !ok { failed += 1 }
+        }
+        print("")
+        if failed == 0 {
+            print("pan harness 通过")
+            return true
+        }
+        print("pan harness 失败：\(failed) 项")
+        return false
+    }
+}
+
 /// 事件 tap 的 mask。滚轮完全不在 mask 内：不做任何滚轮处理。
 enum TapEvents {
     private static func bit(_ type: CGEventType) -> CGEventMask {
@@ -700,6 +895,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var replayGuardUntil: CFAbsoluteTime = 0
     private var detectedButtons: Set<Int64> = []
     private var buttonCapture = ButtonCapture()
+    private var debugLastPoint: CGPoint?
     private(set) var syntheticPostCount = 0
 
     private var statusItem: NSStatusItem!
@@ -728,6 +924,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupStatusItem()
         startPermissionPolling()
         refreshEnvironment(force: true)
+        if DebugPan.enabled {
+            let pan = panMachine.config
+            DebugPan.log("config enabled=\(enabled) button=\(panButtonNumber) sensitivity=\(panSensitivity) invert=\(panInvert) natural=\(pan.naturalScrolling) clickThreshold=\(pan.clickDistanceThreshold) tap=\(tap != nil) ax=\(AXIsProcessTrusted())")
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -1182,6 +1382,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func createTap() {
         guard tap == nil, trusted, enabled else { return }
 
+        if DebugPan.enabled {
+            DebugPan.log("createTap begin trusted=\(trusted) enabled=\(enabled)")
+        }
         guard let newTap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
@@ -1190,6 +1393,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             callback: eventTapCallback,
             userInfo: Unmanaged.passUnretained(self).toOpaque()
         ) else {
+            DebugPan.log("createTap FAILED")
             updateMenu()
             return
         }
@@ -1199,10 +1403,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         CGEvent.tapEnable(tap: newTap, enable: true)
         tap = newTap
         runLoopSource = source
+        DebugPan.log("createTap OK")
         updateMenu()
     }
 
     private func destroyTap() {
+        if DebugPan.enabled, tap != nil { DebugPan.log("destroyTap") }
         if let source = runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
         }
@@ -1277,6 +1483,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let isUp = isMouseUpType(event.type)
         let isDragged = isMouseDraggedType(event.type)
 
+        if DebugPan.enabled {
+            let relevant = isDown || isUp ||
+                (isDragged && (button == panMachine.config.buttonNumber ||
+                               panMachine.isActive || buttonCapture.isCapturing))
+            if relevant {
+                DebugPan.log(String(format: "mouse type=%d %@ button=%lld point=(%.1f,%.1f) active=%@ capture=%@",
+                                    event.type.rawValue,
+                                    isDown ? "down" : (isUp ? "up" : "drag"),
+                                    button, point.x, point.y,
+                                    panMachine.isActive ? "yes" : "no",
+                                    buttonCapture.isCapturing ? "yes" : "no"))
+            }
+        }
+
         // 重放点击刚发出时，即使系统丢掉标记也强制放行，避免“吞掉→再重放”的死循环。
         if (isDown || isUp || isDragged),
            button == panMachine.config.buttonNumber,
@@ -1286,6 +1506,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // 学习/捕获：下一次鼠标按下记录按键，并吞掉这次点击的 up/drag。
         if isDown, buttonCapture.offerDown(button: button) {
+            DebugPan.log("swallow down button=\(button) (capture)")
             panButtonNumber = button
             detectedButtons.insert(button)
             cancelPan()
@@ -1297,9 +1518,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return nil
         }
         if isUp, buttonCapture.offerUp(button: button) {
+            DebugPan.log("swallow up button=\(button) (capture)")
             return nil
         }
         if isDragged, buttonCapture.shouldSwallowDrag(button: button) {
+            DebugPan.log("swallow drag button=\(button) (capture)")
             return nil
         }
         if isDown, PanButtonMigration.validRange.contains(button) {
@@ -1309,11 +1532,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch event.type {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
             guard button == panMachine.config.buttonNumber else {
+                DebugPan.log("pass down button=\(button) (pan=\(panMachine.config.buttonNumber))")
                 return Unmanaged.passUnretained(event)
             }
             // 异常情况下（丢过 up、重复 down）先把旧平移收尾。
             cancelPan()
             stopAllInertia()
+            DebugPan.log("engage pan button=\(button)")
+            debugLastPoint = point
             panMachine.config.naturalScrolling = SystemSettings.isNaturalScrolling()
             if case .engaged = panMachine.mouseDown(button: button,
                                                     at: point,
@@ -1332,6 +1558,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let result = panMachine.mouseUp(button: button,
                                             at: point,
                                             timestamp: timestamp)
+            if DebugPan.enabled {
+                switch result {
+                case .ignored:
+                    DebugPan.log("up ignored")
+                case .replay:
+                    DebugPan.log("up replay (short click)")
+                case .finish(_, let velocity):
+                    DebugPan.log(String(format: "up finish releaseVelocity=(%.1f, %.1f) pt/s",
+                                        velocity.horizontal, velocity.vertical))
+                }
+            }
+            debugLastPoint = nil
             let downEvent = panDownEvent
             panDownEvent = nil
             panHorizontalRemainder = 0
@@ -1367,7 +1605,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
             guard panMachine.isActive,
                   button == panMachine.config.buttonNumber else {
+                DebugPan.log("pass drag button=\(button) (active=\(panMachine.isActive))")
                 return Unmanaged.passUnretained(event)
+            }
+            if DebugPan.enabled {
+                let previous = debugLastPoint ?? point
+                DebugPan.log(String(format: "drag dx=%.1f dy=%.1f point=(%.1f,%.1f)",
+                                    point.x - previous.x, point.y - previous.y,
+                                    point.x, point.y))
+                debugLastPoint = point
             }
             let actions = panMachine.mouseMoved(to: point, timestamp: timestamp)
             postPanActions(actions)
@@ -1375,6 +1621,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         case .mouseMoved:
             guard panMachine.isActive else { return Unmanaged.passUnretained(event) }
+            if DebugPan.enabled {
+                let previous = debugLastPoint ?? point
+                DebugPan.log(String(format: "move dx=%.1f dy=%.1f point=(%.1f,%.1f)",
+                                    point.x - previous.x, point.y - previous.y,
+                                    point.x, point.y))
+                debugLastPoint = point
+            }
             let actions = panMachine.mouseMoved(to: point, timestamp: timestamp)
             postPanActions(actions)
             return Unmanaged.passUnretained(event)
@@ -1473,7 +1726,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                               phase: MomentumPhase) {
         guard let event = SyntheticScroll.momentumEvent(axis: axis,
                                                         deltaPoints: deltaPoints,
-                                                        phase: phase) else { return }
+                                                        phase: phase) else {
+            DebugPan.log("emit momentum FAILED axis=\(axis) internal=\(deltaPoints) phase=\(phase)")
+            return
+        }
+        if DebugPan.enabled {
+            DebugPan.log(String(format: "emit momentum axis=%@ internal=%d phase=%d point1=%lld point2=%lld fixed1=%.1f fixed2=%.1f continuous=%lld scrollPhase=%lld momentumPhase=%lld",
+                                axis == .horizontal ? "horizontal" : "vertical",
+                                deltaPoints, phase.rawValue,
+                                event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1),
+                                event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2),
+                                event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1),
+                                event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2),
+                                event.getIntegerValueField(.scrollWheelEventIsContinuous),
+                                event.getIntegerValueField(.scrollWheelEventScrollPhase),
+                                event.getIntegerValueField(.scrollWheelEventMomentumPhase)))
+        }
         syntheticPostCount += 1
         event.post(tap: .cghidEventTap)
     }
@@ -1483,7 +1751,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                              phase: GesturePhase) {
         guard let event = SyntheticScroll.gestureEvent(axis: axis,
                                                        deltaPoints: deltaPoints,
-                                                       phase: phase) else { return }
+                                                       phase: phase) else {
+            DebugPan.log("emit gesture FAILED axis=\(axis) internal=\(deltaPoints) phase=\(phase)")
+            return
+        }
+        if DebugPan.enabled {
+            DebugPan.log(String(format: "emit gesture axis=%@ internal=%d phase=%d point1=%lld point2=%lld fixed1=%.1f fixed2=%.1f continuous=%lld scrollPhase=%lld momentumPhase=%lld",
+                                axis == .horizontal ? "horizontal" : "vertical",
+                                deltaPoints, phase.rawValue,
+                                event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1),
+                                event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2),
+                                event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1),
+                                event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2),
+                                event.getIntegerValueField(.scrollWheelEventIsContinuous),
+                                event.getIntegerValueField(.scrollWheelEventScrollPhase),
+                                event.getIntegerValueField(.scrollWheelEventMomentumPhase)))
+        }
         syntheticPostCount += 1
         event.post(tap: .cghidEventTap)
     }
@@ -1493,18 +1776,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             switch action {
             case .scroll(let axis, let delta, let phase):
                 if phase == .ended {
+                    if DebugPan.enabled {
+                        DebugPan.log("action axis=\(axis) delta=\(delta) phase=ended")
+                    }
                     resetPanRemainder(axis)
                     postGesture(axis: axis, deltaPoints: 0, phase: .ended)
                     continue
                 }
                 let pixels = accumulatePanPixels(delta, axis: axis)
-                if phase == .changed && pixels == 0 { continue }
+                if DebugPan.enabled {
+                    DebugPan.log("action axis=\(axis) delta=\(delta) phase=\(phase) pixels=\(pixels)")
+                }
+                if phase == .changed && pixels == 0 {
+                    if DebugPan.enabled {
+                        DebugPan.log("skip zero-pixel changed axis=\(axis)")
+                    }
+                    continue
+                }
                 postGesture(axis: axis, deltaPoints: pixels, phase: phase)
             }
         }
     }
 
     private func replayTriggerClick(down: CGEvent, up: CGEvent) {
+        DebugPan.log("replay trigger click")
         guard let downCopy = down.copy(),
               let upCopy = up.copy() else { return }
         SyntheticScroll.markForReplay(downCopy)
@@ -1520,6 +1815,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func cancelPan() {
+        if DebugPan.enabled, panMachine.isActive { DebugPan.log("cancelPan") }
         panDownEvent = nil
         panHorizontalRemainder = 0
         panVerticalRemainder = 0
@@ -2395,12 +2691,20 @@ enum SelfTest {
 
 // MARK: - 入口
 
+if CommandLine.arguments.contains("--pan-harness") {
+    exit(PanHarness.runCLI() ? 0 : 1)
+}
+
 if CommandLine.arguments.contains("--debug-buttons") {
     DebugButtons.run()
 }
 
 if CommandLine.arguments.contains("--self-test") {
     exit(SelfTest.run() ? 0 : 1)
+}
+
+if DebugPan.enabled {
+    DebugPan.start()
 }
 
 let application = NSApplication.shared

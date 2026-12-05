@@ -20,9 +20,10 @@ open "Wheel Inertia.app"
 plutil -lint Info.plist
 codesign -dv "Wheel Inertia.app"
 "Wheel Inertia.app/Contents/MacOS/WheelInertia" --self-test
+"Wheel Inertia.app/Contents/MacOS/WheelInertia" --pan-harness
 ```
 
-`--self-test` 只跑纯逻辑（平移状态机、两轴惯性、按键捕获、迁移、滚轮零处理），不创建窗口，不需要辅助功能权限。
+`--self-test` 只跑纯逻辑（平移状态机、两轴惯性、按键捕获、迁移、滚轮零处理），不创建窗口，不需要辅助功能权限。`--pan-harness` 用透明测试窗口里的 `NSScrollView`，把 `PanMachine` 产生的真实水平事件直接投进去，对「不在末端 / 已到 maxX」做对比；同样不需要辅助功能权限。
 
 ## 首次授权
 
@@ -93,6 +94,29 @@ defaults write local.wheel-inertia panButtonNumber -int 3
   - 关闭自然滚动：两轴自动反过来。
   - 「平移方向反转」再整体反相，覆盖两轴，默认关。
 - 每次按下平移按键时会重新读取自然滚动设置；在系统设置里切换后，下一次按住即生效。
+
+## 诊断：侧键平移到底发没发、Finder 收没收到
+
+### `--debug-pan`（只打日志，不改变行为）
+
+```sh
+pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'; open "Wheel Inertia.app" --args --debug-pan; tail -f /tmp/wheel-inertia-debug-pan.log
+```
+
+- 首行打印 `ax=` / `post=` / `natural=` / 平移按键和灵敏度；先确认 `ax=true` 且 `post=true`（没有就去菜单授权；ad-hoc 重建后授权可能失效）。
+- 拖动时打印原始 `dx/dy`、`action ... pixels=`、实际发出的 `emit gesture ... point1= point2= scrollPhase=`，以及被吞的 `swallow down/up/drag button=`。
+- 在 Finder 列视图末端复现时，日志能直接分开：
+  - 有 `emit gesture axis=horizontal ... point2=负`（自然=0 右拖）但 Finder 不动 → 事件已发，末端边界；
+  - 没有 `emit` 或 `skip zero-pixel` → 我们没发/没凑出像素；
+  - 不在末端也不动 → 目标 App 不接受这类合成事件。
+
+### `--pan-harness`
+
+```sh
+"Wheel Inertia.app/Contents/MacOS/WheelInertia" --pan-harness
+```
+
+输出 `NSScrollView` 的 `contentView.bounds.origin.x`：不在末端时右/左拖都移动；滚到 `maxX`（3700）后继续往右，`origin.x` 会越界（橡皮筋），往左则离开末端。每个用例使用独立的透明窗口，不读辅助功能权限。
 
 ## 物理模型（只作用于平移）
 
