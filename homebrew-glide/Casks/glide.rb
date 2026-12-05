@@ -1,5 +1,4 @@
-# 未公证分发：安装时必须加 --no-quarantine。
-# 完整命令：brew install --cask --no-quarantine glide
+# 未公证分发：Homebrew 7 已移除 --no-quarantine，安装后按下述 caveats 清 quarantine。
 cask "glide" do
   version "1.1"
   sha256 "f7fbf3af0bef218abb486c5753a12ede343389ce74f229287865ff9d94f638a9"
@@ -18,4 +17,11 @@ cask "glide" do
   zap trash: [
     "~/Library/Preferences/local.glide.plist",
   ]
+
+  caveats <<~EOS
+    未公证：首次打开前执行
+      xattr -dr com.apple.quarantine /Applications/Glide.app
+    或在「系统设置 › 隐私与安全性」点「仍要打开」。
+    之后到「隐私与安全性 › 辅助功能」勾选 Glide。
+  EOS
 end

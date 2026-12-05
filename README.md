@@ -21,13 +21,14 @@
 ```bash
 brew tap Axingat/glide
 brew trust axingat/glide          # 新版 Homebrew 要求显式信任第三方 tap
-brew install --cask --no-quarantine glide
+brew install --cask glide
+xattr -dr com.apple.quarantine /Applications/Glide.app   # 未公证，必做一次
 ```
 
 Tap 仓库：https://github.com/Axingat/homebrew-glide
 
 - 分发为 **arm64-only、macOS 13+**；Intel 机器不能运行。
-- 未公证：安装必须 `--no-quarantine`（否则首次打开会被 Gatekeeper 拦）。
+- 未公证：Homebrew 7 已移除 `--no-quarantine`，装完要清一次 quarantine（或首次用「仍要打开」）。
 - 当前 bundle id `local.glide` 仅作本地分发；对外发布前应改成反域名。改 bundle id 等于新 App，辅助功能授权和设置都要重来。
 
 ## 构建与运行
