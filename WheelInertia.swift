@@ -2263,6 +2263,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateMenu()
     }
 
+    func setClickDurationForSelfTest(_ value: TimeInterval) {
+        panMachine.config.clickDurationThreshold = value
+    }
+
     func resetForSelfTest() {
         captureTimer?.invalidate()
         captureTimer = nil
@@ -2869,6 +2873,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if buttonCapture.isCapturing {
             return captureTriggerInput(event)
+        }
+        if buttonCapture.awaitingKeyUp != nil, event.type == .keyDown {
+            return nil
         }
         if swallowCapturedUp(event) {
             return nil
@@ -5161,6 +5168,7 @@ enum SelfTest {
 
         triggerDelegate.setTriggerBindingForSelfTest(
             TriggerBinding(kind: .key, buttonNumber: 4, keyCode: 99, modifiers: 2))
+        triggerDelegate.setClickDurationForSelfTest(1.0)
         let replayBefore = triggerDelegate.replayCountForSelfTest
         let shortDown = CGEvent(keyboardEventSource: nil, virtualKey: 99, keyDown: true)!
         shortDown.flags = .maskAlternate
@@ -5170,7 +5178,8 @@ enum SelfTest {
         _ = triggerDelegate.handle(event: shortUp)
         harness.check(!triggerDelegate.isPanActiveForSelfTest &&
                       triggerDelegate.replayCountForSelfTest > replayBefore,
-                      "键盘短按重放原始按键")
+                      "键盘短按重放原始按键",
+                      "active=\(triggerDelegate.isPanActiveForSelfTest) replay=\(triggerDelegate.replayCountForSelfTest - replayBefore)")
         triggerDelegate.resetForSelfTest()
 
         triggerDelegate.setTriggerBindingForSelfTest(
