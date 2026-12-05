@@ -202,13 +202,32 @@ struct InertiaEngine {
 // MARK: - 侧键平移状态机（纯逻辑，可自检）
 
 enum AxisLockMode: String, CaseIterable {
-    case auto
+    case target
+    case dominant
     case free
 
     var title: String {
         switch self {
-        case .auto: return "自动（锁定主轴）"
+        case .target: return "按目标（滚动条方向，默认）"
+        case .dominant: return "主导轴"
         case .free: return "自由（两轴都发）"
+        }
+    }
+}
+
+/// AX 探测出的目标滚动能力。
+enum ScrollProbeResult: String {
+    case horizontalOnly
+    case verticalOnly
+    case both
+    case none
+
+    var title: String {
+        switch self {
+        case .horizontalOnly: return "horizontalOnly"
+        case .verticalOnly: return "verticalOnly"
+        case .both: return "both"
+        case .none: return "none"
         }
     }
 }
@@ -231,7 +250,7 @@ struct PanConfig {
     static let sensitivityRange = 0.5...3.0
     static let defaultInvert = false
     static let defaultNaturalScrolling = true
-    static let defaultAxisLock = AxisLockMode.auto
+    static let defaultAxisLock = AxisLockMode.target
 
     init(enabled: Bool = true,
          buttonNumber: Int64 = PanButtonMigration.defaultButton,
@@ -354,6 +373,13 @@ struct PanMachine {
         case scroll(axis: ScrollAxis, delta: Double, phase: GesturePhase)
     }
 
+    private enum MotionStyle {
+        case dominant
+        case free
+        case horizontalOnly
+        case verticalOnly
+    }
+
     enum DownResult: Equatable {
         case ignored
         case engaged
@@ -375,6 +401,7 @@ struct PanMachine {
     private var pendingHorizontal = 0.0
     private var pendingVertical = 0.0
     private var switchVotes = 0
+    private var motionStyle: MotionStyle = .dominant
 
     private static let axisLockThreshold = 6.0
     private static let switchRatio = 1.5
@@ -406,6 +433,12 @@ struct PanMachine {
         pendingHorizontal = 0
         pendingVertical = 0
         switchVotes = 0
+        switch config.axisLock {
+        case .free:
+            motionStyle = .free
+        case .target, .dominant:
+            motionStyle = .dominant
+        }
         startPoint = point
         lastPoint = point
         travelPoint = point
@@ -425,7 +458,7 @@ struct PanMachine {
         maxMovement = max(maxMovement, distance(from: startPoint, to: next))
         appendSample(timestamp, next)
 
-        if config.axisLock == .free {
+        if motionStyle == .free {
             if !hasBegunAny {
                 guard maxMovement >= config.clickDistanceThreshold else { return [] }
                 return beginActions(to: next)
@@ -437,7 +470,16 @@ struct PanMachine {
 
         let move = delta(from: lastPoint, to: next)
         lastPoint = next
-        return autoMoved(move)
+        switch motionStyle {
+        case .dominant:
+            return autoMoved(move)
+        case .horizontalOnly:
+            return forcedMoved(.horizontal, move)
+        case .verticalOnly:
+            return forcedMoved(.vertical, move)
+        case .free:
+            return []
+        }
     }
 
     mutating func mouseUp(button: Int64,
@@ -447,7 +489,7 @@ struct PanMachine {
         guard isActive, config.enabled, button == config.buttonNumber else {
             return .ignored
         }
-        if config.axisLock == .auto {
+        if motionStyle != .free {
             return finishAuto(point: point, rawDelta: rawDelta, timestamp: timestamp)
         }
 
@@ -513,8 +555,16 @@ struct PanMachine {
             pendingHorizontal += move.horizontal
             pendingVertical += move.vertical
             if maxMovement >= config.clickDistanceThreshold {
-                let axis: ScrollAxis = abs(pendingHorizontal) >= abs(pendingVertical)
-                    ? .horizontal : .vertical
+                let axis: ScrollAxis
+                switch motionStyle {
+                case .horizontalOnly:
+                    axis = .horizontal
+                case .verticalOnly:
+                    axis = .vertical
+                case .dominant, .free:
+                    axis = abs(pendingHorizontal) >= abs(pendingVertical)
+                        ? .horizontal : .vertical
+                }
                 lockedAxis = axis
                 switchVotes = 0
                 let delta = axis == .horizontal ? pendingHorizontal : pendingVertical
@@ -538,7 +588,16 @@ struct PanMachine {
                 ]
             }
         } else {
-            actions += autoMoved(move)
+            switch motionStyle {
+            case .dominant:
+                actions += autoMoved(move)
+            case .horizontalOnly:
+                actions += forcedMoved(.horizontal, move)
+            case .verticalOnly:
+                actions += forcedMoved(.vertical, move)
+            case .free:
+                break
+            }
             releaseVelocity = lockedVelocity(sampledVelocity())
             actions += endedActions()
         }
@@ -606,6 +665,66 @@ struct PanMachine {
             hasBegunVertical = true
         }
         return delta == 0 ? [] : [.scroll(axis: axis, delta: delta, phase: .began)]
+    }
+
+    /// AX 探测结果只在“按目标”模式、手势仍进行时生效。
+    mutating func applyProbe(_ result: ScrollProbeResult) {
+        guard isActive, config.axisLock == .target else { return }
+        switch result {
+        case .horizontalOnly:
+            motionStyle = .horizontalOnly
+        case .verticalOnly:
+            motionStyle = .verticalOnly
+        case .both:
+            motionStyle = .dominant
+        case .none:
+            motionStyle = .free
+        }
+    }
+
+    /// 强制单轴：次轴一律不产生 action；已在旧轴开始时补 ended，再在新轴 began。
+    private mutating func forcedMoved(_ axis: ScrollAxis, _ move: PanDelta) -> [Action] {
+        pendingHorizontal += move.horizontal
+        pendingVertical += move.vertical
+
+        if lockedAxis == nil {
+            guard maxMovement >= Self.axisLockThreshold else { return [] }
+            lockedAxis = axis
+            switchVotes = 0
+            let delta = axis == .horizontal ? pendingHorizontal : pendingVertical
+            if axis == .horizontal {
+                hasBegunHorizontal = true
+            } else {
+                hasBegunVertical = true
+            }
+            return delta == 0 ? [] : [.scroll(axis: axis, delta: delta, phase: .began)]
+        }
+
+        if lockedAxis != axis {
+            let old = lockedAxis!
+            var actions: [Action] = []
+            if old == .horizontal {
+                hasBegunHorizontal = false
+                actions.append(.scroll(axis: .horizontal, delta: 0, phase: .ended))
+            } else {
+                hasBegunVertical = false
+                actions.append(.scroll(axis: .vertical, delta: 0, phase: .ended))
+            }
+            lockedAxis = axis
+            if axis == .horizontal {
+                hasBegunHorizontal = true
+            } else {
+                hasBegunVertical = true
+            }
+            let delta = axis == .horizontal ? move.horizontal : move.vertical
+            if delta != 0 {
+                actions.append(.scroll(axis: axis, delta: delta, phase: .began))
+            }
+            return actions
+        }
+
+        let delta = axis == .horizontal ? move.horizontal : move.vertical
+        return delta == 0 ? [] : [.scroll(axis: axis, delta: delta, phase: .changed)]
     }
 
     private func lockedVelocity(_ velocity: PanVelocity) -> PanVelocity {
@@ -738,6 +857,7 @@ struct PanMachine {
         pendingHorizontal = 0
         pendingVertical = 0
         switchVotes = 0
+        motionStyle = .dominant
         samples.removeAll(keepingCapacity: true)
     }
 }
@@ -851,6 +971,233 @@ enum DebugPan {
         if let data = (line + "\n").data(using: .utf8) {
             handle?.write(data)
         }
+    }
+}
+
+/// 光标下目标的 AX 滚动能力探测。所有 AX 调用在后台队列，主线程只拿结果。
+enum ScrollProbe {
+    struct Report {
+        let result: ScrollProbeResult
+        let horizontal: Bool
+        let vertical: Bool
+        let chain: [String]
+        let duration: TimeInterval
+        let cacheHit: Bool
+        let error: String?
+    }
+
+    private struct CacheEntry {
+        let result: ScrollProbeResult
+        let horizontal: Bool
+        let vertical: Bool
+        let chain: [String]
+        let time: TimeInterval
+    }
+
+    private static let queue = DispatchQueue(label: "local.wheel-inertia.ax-probe",
+                                             qos: .userInitiated)
+    private static let cacheLock = NSLock()
+    private static var cache: [String: CacheEntry] = [:]
+    private static let cacheLifetime: TimeInterval = 1.0
+    private static let timeout: TimeInterval = 0.08
+
+    /// 异步探测；60ms 后台预算 + 80ms 主线程兜底，绝不阻塞事件 tap。
+    static func request(point: CGPoint,
+                        completion: @escaping (ScrollProbeResult, Report) -> Void) {
+        let box = CompletionBox(completion: completion)
+        let started = CACurrentMediaTime()
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) {
+            box.finish(.both, Report(result: .both,
+                                     horizontal: false,
+                                     vertical: false,
+                                     chain: ["timeout after \(timeout)s"],
+                                     duration: CACurrentMediaTime() - started,
+                                     cacheHit: false,
+                                     error: "timeout"))
+        }
+        queue.async {
+            let report = probeSync(point: point)
+            box.finish(report.result, report)
+        }
+    }
+
+    private final class CompletionBox {
+        private let lock = NSLock()
+        private var done = false
+        private let completion: (ScrollProbeResult, Report) -> Void
+
+        init(completion: @escaping (ScrollProbeResult, Report) -> Void) {
+            self.completion = completion
+        }
+
+        func finish(_ result: ScrollProbeResult, _ report: Report) {
+            lock.lock()
+            if done { lock.unlock(); return }
+            done = true
+            lock.unlock()
+            DispatchQueue.main.async {
+                self.completion(result, report)
+            }
+        }
+    }
+
+    static func probeSync(point: CGPoint) -> Report {
+        let started = CACurrentMediaTime()
+        guard AXIsProcessTrusted() else {
+            return Report(result: .both, horizontal: false, vertical: false,
+                          chain: ["AXIsProcessTrusted=false"],
+                          duration: CACurrentMediaTime() - started,
+                          cacheHit: false, error: "AX permission denied")
+        }
+
+        let system = AXUIElementCreateSystemWide()
+        _ = AXUIElementSetMessagingTimeout(system, 0.05)
+        var element: AXUIElement?
+        let error = AXUIElementCopyElementAtPosition(system,
+                                                      Float(point.x),
+                                                      Float(point.y),
+                                                      &element)
+        var start: AXUIElement? = element
+        var fallback = ""
+        if error != .success || start == nil {
+            start = focusedWindowElement(system)
+            fallback = "elementAtPosition error=\(error.rawValue); focusFallback"
+        }
+        guard let startElement = start else {
+            return Report(result: .both, horizontal: false, vertical: false,
+                          chain: [fallback, "no AX element"],
+                          duration: CACurrentMediaTime() - started,
+                          cacheHit: false, error: "no AX element")
+        }
+
+        var pid: pid_t = 0
+        _ = AXUIElementGetPid(startElement, &pid)
+        let key = "\(pid)-\(CFHash(startElement))"
+        let now = CACurrentMediaTime()
+        cacheLock.lock()
+        if let entry = cache[key], now - entry.time <= cacheLifetime {
+            cacheLock.unlock()
+            return Report(result: entry.result,
+                          horizontal: entry.horizontal,
+                          vertical: entry.vertical,
+                          chain: entry.chain + ["cache hit \(String(format: "%.0f", (now - entry.time) * 1000))ms"],
+                          duration: CACurrentMediaTime() - started,
+                          cacheHit: true, error: nil)
+        }
+        cacheLock.unlock()
+
+        var horizontal = false
+        var vertical = false
+        var chain: [String] = []
+        var limit = 240
+
+        var current: AXUIElement? = startElement
+        var depth = 0
+        while let el = current, depth < 24, limit > 0 {
+            _ = AXUIElementSetMessagingTimeout(el, 0.05)
+            inspect(el, depth: 0, maxDepth: 2,
+                    horizontal: &horizontal, vertical: &vertical,
+                    chain: &chain, limit: &limit)
+            current = axElement(copyAttribute(el, kAXParentAttribute as String))
+            depth += 1
+        }
+
+        let result: ScrollProbeResult
+        if horizontal && vertical {
+            result = .both
+        } else if horizontal {
+            result = .horizontalOnly
+        } else if vertical {
+            result = .verticalOnly
+        } else {
+            result = .none
+        }
+
+        let report = Report(result: result, horizontal: horizontal,
+                            vertical: vertical,
+                            chain: (fallback.isEmpty ? [] : [fallback]) + chain,
+                            duration: CACurrentMediaTime() - started,
+                            cacheHit: false, error: nil)
+        cacheLock.lock()
+        cache[key] = CacheEntry(result: result, horizontal: horizontal,
+                                vertical: vertical, chain: report.chain,
+                                time: CACurrentMediaTime())
+        cacheLock.unlock()
+        return report
+    }
+
+    private static func focusedWindowElement(_ system: AXUIElement) -> AXUIElement? {
+        guard let focusedApp = axElement(copyAttribute(system,
+                                                       kAXFocusedApplicationAttribute as String))
+        else { return nil }
+        return axElement(copyAttribute(focusedApp, kAXFocusedWindowAttribute as String))
+    }
+
+    private static func inspect(_ element: AXUIElement,
+                                depth: Int,
+                                maxDepth: Int,
+                                horizontal: inout Bool,
+                                vertical: inout Bool,
+                                chain: inout [String],
+                                limit: inout Int) {
+        guard limit > 0 else { return }
+        limit -= 1
+
+        let role = stringAttribute(element, kAXRoleAttribute as String) ?? "?"
+        let title = stringAttribute(element, kAXTitleAttribute as String)
+            ?? stringAttribute(element, kAXDescriptionAttribute as String)
+            ?? ""
+        let h = axElement(copyAttribute(element, kAXHorizontalScrollBarAttribute as String)) != nil
+        let v = axElement(copyAttribute(element, kAXVerticalScrollBarAttribute as String)) != nil
+        let orientation = stringAttribute(element, kAXOrientationAttribute as String)
+        let hBar = role == "AXScrollBar" &&
+            orientation == "AXHorizontalOrientation"
+        let vBar = role == "AXScrollBar" &&
+            orientation == "AXVerticalOrientation"
+        let isScrollArea = role == "AXScrollArea" || role == "AXBrowser"
+        if h || hBar { horizontal = true }
+        if v || vBar { vertical = true }
+        if h || v || hBar || vBar || isScrollArea || depth == 0 {
+            let flags = "h=\(h || hBar) v=\(v || vBar)"
+            chain.append(String(repeating: "  ", count: depth) + "\(role) \(title) \(flags)")
+        }
+
+        guard depth < maxDepth else { return }
+        for child in children(element).prefix(30) {
+            inspect(child, depth: depth + 1, maxDepth: maxDepth,
+                    horizontal: &horizontal, vertical: &vertical,
+                    chain: &chain, limit: &limit)
+            if limit <= 0 { break }
+        }
+    }
+
+    private static func copyAttribute(_ element: AXUIElement,
+                                      _ name: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        let error = AXUIElementCopyAttributeValue(element, name as CFString, &value)
+        return error == .success ? value : nil
+    }
+
+    private static func stringAttribute(_ element: AXUIElement, _ name: String) -> String? {
+        copyAttribute(element, name) as? String
+    }
+
+    private static func axElement(_ value: CFTypeRef?) -> AXUIElement? {
+        guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        return unsafeBitCast(value, to: AXUIElement.self)
+    }
+
+    private static func children(_ element: AXUIElement) -> [AXUIElement] {
+        guard let value = copyAttribute(element, kAXChildrenAttribute as String) else {
+            return []
+        }
+        if let array = value as? [AXUIElement] {
+            return array
+        }
+        let array = value as? NSArray
+        return (array ?? []).compactMap { axElement($0 as CFTypeRef) }
     }
 }
 
@@ -1051,14 +1398,16 @@ enum PanHarness {
         return scroll.contentView.bounds.origin
     }
 
-    private static func runJitter(_ mode: AxisLockMode) -> (actions: Int, endY: CGFloat) {
+    private static func runJitter(_ mode: AxisLockMode,
+                                  probe: ScrollProbeResult? = nil) -> (actions: Int, endY: CGFloat) {
         var machine = PanMachine(config: PanConfig(sensitivity: 1.0,
                                                     invert: false,
                                                     naturalScrolling: false,
                                                     axisLock: mode))
         _ = machine.mouseDown(button: 3, at: NSPoint(x: 500, y: 500), timestamp: 1000)
-        let actions = machine.mouseMoved(to: NSPoint(x: 506, y: 503),
-                                          rawDelta: CGSize(width: 6, height: 3),
+        if let probe { machine.applyProbe(probe) }
+        let actions = machine.mouseMoved(to: NSPoint(x: 508, y: 505),
+                                          rawDelta: CGSize(width: 8, height: 5),
                                           timestamp: 1000.02)
         let vertical = actions.filter {
             if case .scroll(.vertical, _, _) = $0 { return true }
@@ -1186,14 +1535,14 @@ enum PanHarness {
         }
 
         let freeJitter = runJitter(.free)
-        let autoJitter = runJitter(.auto)
+        let autoJitter = runJitter(.target, probe: .horizontalOnly)
         print(String(format: "\njitter: free actions=%d y=50.0→%.1f；auto actions=%d y=50.0→%.1f",
                      freeJitter.actions, freeJitter.endY,
                      autoJitter.actions, autoJitter.endY))
         let jitterChecks: [(String, Bool, String)] = [
             ("自由模式带抖动水平拖 → y 漂移", freeJitter.actions > 0 && freeJitter.endY != 50,
              String(format: "actions=%d y=50.0→%.1f", freeJitter.actions, freeJitter.endY)),
-            ("自动轴锁定 → y 不变", autoJitter.actions == 0 && autoJitter.endY == 50,
+            ("horizontalOnly 探测 → y 不变", autoJitter.actions == 0 && autoJitter.endY == 50,
              String(format: "actions=%d y=50.0→%.1f", autoJitter.actions, autoJitter.endY)),
         ]
         for (name, ok, detail) in jitterChecks {
@@ -1286,6 +1635,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var detectedButtons: Set<Int64> = []
     private var buttonCapture = ButtonCapture()
     private var debugLastPoint: CGPoint?
+    private var gestureGeneration = 0
     private(set) var syntheticPostCount = 0
 
     private var statusItem: NSStatusItem!
@@ -1355,8 +1705,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         panInvert = defaults.bool(forKey: Key.panInvert)
-        axisLock = AxisLockMode(rawValue: defaults.string(forKey: Key.axisLock) ?? "")
-            ?? PanConfig.defaultAxisLock
+        let axisLockRaw = defaults.string(forKey: Key.axisLock) ?? ""
+        if let mode = AxisLockMode(rawValue: axisLockRaw) {
+            axisLock = mode
+        } else if axisLockRaw == "auto" {
+            // 旧版的“自动”就是主导轴锁定，保留它的行为。
+            axisLock = .dominant
+        } else {
+            axisLock = PanConfig.defaultAxisLock
+        }
         let pan = PanConfig(
             enabled: enabled,
             buttonNumber: panButtonNumber,
@@ -1981,6 +2338,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 panHorizontalRemainder = 0
                 panVerticalRemainder = 0
                 panDownEvent = event.copy()
+                gestureGeneration += 1
+                let generation = gestureGeneration
+                if panMachine.config.axisLock == .target {
+                    DebugPan.log("probe start point=(\(point.x),\(point.y))")
+                    ScrollProbe.request(point: point) { [weak self] result, report in
+                        guard let self, self.gestureGeneration == generation else { return }
+                        self.panMachine.applyProbe(result)
+                        DebugPan.log(String(format: "probe result=%@ h=%@ v=%@ cache=%@ duration=%.1fms error=%@",
+                                            result.title,
+                                            report.horizontal ? "yes" : "no",
+                                            report.vertical ? "yes" : "no",
+                                            report.cacheHit ? "yes" : "no",
+                                            report.duration * 1000,
+                                            report.error ?? "-"))
+                        for line in report.chain.prefix(8) {
+                            DebugPan.log("probe chain: \(line)")
+                        }
+                    }
+                }
                 return nil
             }
             return Unmanaged.passUnretained(event)
@@ -2301,6 +2677,67 @@ private let eventTapCallback: CGEventTapCallBack = { proxy, type, event, refcon 
     }
 }
 
+// MARK: - AX 探测 CLI
+
+enum ProbeCLI {
+    private static let logPath = "/tmp/wheel-inertia-probe.log"
+    private static func emit(_ line: String) {
+        print(line)
+        if let data = (line + "\n").data(using: .utf8) {
+            if let handle = FileHandle(forWritingAtPath: logPath) {
+                handle.seekToEndOfFile()
+                handle.write(data)
+                handle.closeFile()
+            } else {
+                try? (line + "\n").write(toFile: logPath, atomically: true, encoding: .utf8)
+            }
+        }
+    }
+
+    static func run() -> Never {
+        setbuf(stdout, nil)
+        try? "".write(toFile: logPath, atomically: true, encoding: .utf8)
+        let point: CGPoint
+        if let index = CommandLine.arguments.firstIndex(of: "--at"),
+           index + 1 < CommandLine.arguments.count {
+            let parts = CommandLine.arguments[index + 1].split(separator: ",")
+            if parts.count == 2,
+               let x = Double(parts[0]), let y = Double(parts[1]) {
+                point = CGPoint(x: x, y: y)
+            } else {
+                emit("用法：--probe [--at x,y]")
+                exit(2)
+            }
+        } else {
+            point = CGEvent(source: nil)?.location ?? .zero
+        }
+
+        emit(String(format: "Wheel Inertia --probe at (%.1f, %.1f); AX=%d",
+                    point.x, point.y, AXIsProcessTrusted() ? 1 : 0))
+        guard AXIsProcessTrusted() else {
+            _ = AXIsProcessTrustedWithOptions(
+                [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            )
+            emit("辅助功能未授权；授权后重试 --probe。")
+            exit(2)
+        }
+
+        let report = ScrollProbe.probeSync(point: point)
+        emit(String(format: "result=%@ horizontal=%@ vertical=%@ duration=%.1fms cache=%@ error=%@",
+                    report.result.title,
+                    report.horizontal ? "yes" : "no",
+                    report.vertical ? "yes" : "no",
+                    report.duration * 1000,
+                    report.cacheHit ? "yes" : "no",
+                    report.error ?? "-"))
+        emit("chain:")
+        for line in report.chain {
+            emit("  \(line)")
+        }
+        exit(report.error == nil ? 0 : 1)
+    }
+}
+
 // MARK: - 侧键探测
 
 enum DebugButtons {
@@ -2452,6 +2889,7 @@ enum SelfTest {
         testPanLongHold(&harness)
         testPanGating(&harness)
         testAxisLock(&harness)
+        testTargetPolicy(&harness)
         testPanCancelAndReverse(&harness)
         printGlideTable()
 
@@ -3113,6 +3551,98 @@ enum SelfTest {
         }
     }
 
+    private static func runTargetCase(_ result: ScrollProbeResult,
+                                      raw: CGSize) -> (actions: [PanMachine.Action],
+                                                       locked: ScrollAxis?,
+                                                       velocity: PanVelocity) {
+        var p = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                              invert: false,
+                                              naturalScrolling: false,
+                                              axisLock: .target))
+        _ = p.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        p.applyProbe(result)
+        var actions = p.mouseMoved(to: point(100, 100),
+                                   rawDelta: raw,
+                                   timestamp: 1000.02)
+        actions += p.mouseMoved(to: point(100, 100),
+                                rawDelta: raw,
+                                timestamp: 1000.04)
+        let locked = p.lockedAxis
+        var velocity = PanVelocity.zero
+        if case .finish(let upActions, let v) = p.mouseUp(button: 3,
+                                                          at: point(100, 100),
+                                                          rawDelta: .zero,
+                                                          timestamp: 1000.10) {
+            actions += upActions
+            velocity = v
+        }
+        return (actions, locked, velocity)
+    }
+
+    private static func testTargetPolicy(_ harness: inout Harness) {
+        print("\n[目标探测] 四态策略矩阵")
+
+        let horizontalOnly = runTargetCase(.horizontalOnly,
+                                           raw: CGSize(width: 6, height: 6))
+        harness.check(horizontalOnly.locked == .horizontal &&
+                      axisDeltas(horizontalOnly.actions, axis: .vertical).isEmpty &&
+                      axisDeltas(horizontalOnly.actions, axis: .horizontal).contains { $0 != 0 },
+                      "horizontalOnly → 只发 axis2")
+        harness.check(horizontalOnly.velocity.horizontal != 0 &&
+                      horizontalOnly.velocity.vertical == 0,
+                      "horizontalOnly → 惯性只有水平")
+
+        let verticalOnly = runTargetCase(.verticalOnly,
+                                         raw: CGSize(width: 6, height: 6))
+        harness.check(verticalOnly.locked == .vertical &&
+                      axisDeltas(verticalOnly.actions, axis: .horizontal).isEmpty &&
+                      axisDeltas(verticalOnly.actions, axis: .vertical).contains { $0 != 0 },
+                      "verticalOnly → 只发 axis1")
+        harness.check(verticalOnly.velocity.horizontal == 0 &&
+                      verticalOnly.velocity.vertical != 0,
+                      "verticalOnly → 惯性只有垂直")
+
+        let both = runTargetCase(.both, raw: CGSize(width: 6, height: 6))
+        harness.check(both.locked == .horizontal &&
+                      axisDeltas(both.actions, axis: .vertical).isEmpty,
+                      "both → 主导轴锁定（45° 不翻）")
+        harness.check(both.velocity.horizontal != 0 && both.velocity.vertical == 0,
+                      "both → 惯性只有锁定轴")
+
+        let none = runTargetCase(.none, raw: CGSize(width: 6, height: 6))
+        harness.check(none.locked == nil &&
+                      axisDeltas(none.actions, axis: .horizontal).contains { $0 != 0 } &&
+                      axisDeltas(none.actions, axis: .vertical).contains { $0 != 0 },
+                      "none → 自由两轴都发")
+        harness.check(none.velocity.horizontal != 0 && none.velocity.vertical != 0,
+                      "none → 两轴惯性都保留")
+
+        let failed = runTargetCase(.both, raw: CGSize(width: 6, height: 6))
+        harness.check(failed.locked == .horizontal &&
+                      axisDeltas(failed.actions, axis: .vertical).isEmpty,
+                      "探测失败/超时 → both（主导轴）")
+
+        // 探测晚到：已锁水平，解析为 verticalOnly 后下一帧强制切到垂直。
+        var late = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                 invert: false,
+                                                 naturalScrolling: false,
+                                                 axisLock: .target))
+        _ = late.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        _ = late.mouseMoved(to: point(100, 100),
+                            rawDelta: CGSize(width: 8, height: 0),
+                            timestamp: 1000.02)
+        late.applyProbe(.verticalOnly)
+        let switched = late.mouseMoved(to: point(100, 100),
+                                       rawDelta: CGSize(width: 8, height: 8),
+                                       timestamp: 1000.04)
+        harness.check(late.lockedAxis == .vertical,
+                      "晚到 verticalOnly → 切到垂直")
+        harness.check(axisDeltas(switched, axis: .horizontal).allSatisfy { $0 == 0 } &&
+                      axisDeltas(switched, axis: .vertical).contains { $0 != 0 },
+                      "晚到探测切换后旧轴为 0、新轴正常",
+                      "\(switched)")
+    }
+
     private static func testAxisLock(_ harness: inout Harness) {
         print("\n[轴锁定] 主轴抑制 / 45° 稳定 / 换向滞后")
 
@@ -3120,7 +3650,7 @@ enum SelfTest {
         var horizontal = PanMachine(config: PanConfig(sensitivity: 1.0,
                                                        invert: false,
                                                        naturalScrolling: true,
-                                                       axisLock: .auto))
+                                                       axisLock: .dominant))
         _ = horizontal.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
         _ = horizontal.mouseMoved(to: point(100, 100),
                                   rawDelta: CGSize(width: 3, height: 1.5),
@@ -3155,7 +3685,7 @@ enum SelfTest {
         var vertical = PanMachine(config: PanConfig(sensitivity: 1.0,
                                                      invert: false,
                                                      naturalScrolling: true,
-                                                     axisLock: .auto))
+                                                     axisLock: .dominant))
         _ = vertical.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
         _ = vertical.mouseMoved(to: point(100, 100),
                                 rawDelta: CGSize(width: 1.5, height: 3),
@@ -3190,7 +3720,7 @@ enum SelfTest {
         var diagonal = PanMachine(config: PanConfig(sensitivity: 1.0,
                                                      invert: false,
                                                      naturalScrolling: true,
-                                                     axisLock: .auto))
+                                                     axisLock: .dominant))
         _ = diagonal.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
         _ = diagonal.mouseMoved(to: point(100, 100),
                                 rawDelta: CGSize(width: 3, height: 3),
@@ -3216,7 +3746,7 @@ enum SelfTest {
         var switching = PanMachine(config: PanConfig(sensitivity: 1.0,
                                                       invert: false,
                                                       naturalScrolling: true,
-                                                      axisLock: .auto))
+                                                      axisLock: .dominant))
         _ = switching.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
         _ = switching.mouseMoved(to: point(100, 100),
                                  rawDelta: CGSize(width: 3, height: 0),
@@ -3293,6 +3823,10 @@ enum SelfTest {
 }
 
 // MARK: - 入口
+
+if CommandLine.arguments.contains("--probe") {
+    ProbeCLI.run()
+}
 
 if CommandLine.arguments.contains("--pan-harness") {
     exit(PanHarness.runCLI() ? 0 : 1)
