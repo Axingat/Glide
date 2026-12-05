@@ -8,7 +8,7 @@ let eventTapCallback: CGEventTapCallBack = { proxy, type, event, refcon in
 
     switch type {
     case .scrollWheel:
-        return Unmanaged.passUnretained(event)
+        return delegate.handle(event: event)
     case .leftMouseDown, .leftMouseUp, .leftMouseDragged,
          .rightMouseDown, .rightMouseUp, .rightMouseDragged,
          .otherMouseDown, .otherMouseUp, .otherMouseDragged,

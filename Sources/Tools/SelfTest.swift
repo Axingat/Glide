@@ -85,6 +85,9 @@ enum SelfTest {
         testZoomAccumulation(&harness)
         testZoomFrameCap(&harness)
         testZoomEndedAfterIdle(&harness)
+        testWheelPassThroughWhenTriggerUp(&harness)
+        testWheelSwallowedWhenTriggerDown(&harness)
+        testSyntheticZoomNotSwallowed(&harness)
         testBundleMetadata(&harness)
         testAsyncLog(&harness)
         testSettingsDomainMigration(&harness)
@@ -123,8 +126,8 @@ enum SelfTest {
     }
 
     private static func testWheelBypass(_ harness: inout Harness) {
-        print("\n[滚轮] 完全不处理")
-        harness.check(!TapEvents.includesScrollWheel, "tap mask 不含 scrollWheel")
+        print("\n[滚轮] 无右键时放行")
+        harness.check(TapEvents.includesScrollWheel, "tap mask 含 scrollWheel（缩放门控）")
         let delegate = AppDelegate()
         let before = delegate.syntheticPostCount
         for continuous in [0, 1] {
@@ -493,6 +496,81 @@ enum SelfTest {
         harness.check(repeatFlush.isEmpty && !engine.isActive,
                       "重复 flush 不再产出",
                       "\(repeatFlush)")
+    }
+
+    private static func testWheelPassThroughWhenTriggerUp(_ harness: inout Harness) {
+        print("\n[缩放门控] 未按右键 → 滚轮放行")
+        let delegate = AppDelegate()
+        delegate.suppressOutputForTesting = true
+        delegate.suppressPersistenceForTesting = true
+        guard let event = wheelEvent(lines: 1, continuous: 0) else {
+            harness.check(false, "能创建滚轮事件")
+            return
+        }
+        harness.check(delegate.handle(event: event)?.toOpaque() ==
+                      Unmanaged.passUnretained(event).toOpaque() &&
+                      delegate.zoomFrameCountForTesting == 0,
+                      "无右键：原 event 放行、零缩放帧")
+    }
+
+    private static func testWheelSwallowedWhenTriggerDown(_ harness: inout Harness) {
+        print("\n[缩放门控] 右键按住 → 滚轮吞掉并喂 ZoomEngine")
+        let delegate = AppDelegate()
+        delegate.suppressOutputForTesting = true
+        delegate.suppressPersistenceForTesting = true
+        let down = CGEvent(mouseEventSource: nil, mouseType: .rightMouseDown,
+                           mouseCursorPosition: .zero, mouseButton: .right)!
+        down.setIntegerValueField(.mouseEventButtonNumber, value: 1)
+        _ = delegate.handle(event: down)
+        guard let event = wheelEvent(lines: 1, continuous: 0) else {
+            harness.check(false, "能创建滚轮事件")
+            return
+        }
+        let result = delegate.handle(event: event)
+        harness.check(result == nil,
+                      "右键按住：滚轮事件被吞")
+        harness.check(delegate.zoomFrameCountForTesting == 1 &&
+                      delegate.lastZoomFrameForTesting?.phase == .began &&
+                      abs((delegate.lastZoomFrameForTesting?.magnification ?? 0) - 0.05) < 1e-9,
+                      "一帧 began，一格 = 0.05",
+                      "\(String(describing: delegate.lastZoomFrameForTesting))")
+        let up = CGEvent(mouseEventSource: nil, mouseType: .rightMouseUp,
+                         mouseCursorPosition: .zero, mouseButton: .right)!
+        up.setIntegerValueField(.mouseEventButtonNumber, value: 1)
+        _ = delegate.handle(event: up)
+        delegate.resetForTesting()
+    }
+
+    private static func testSyntheticZoomNotSwallowed(_ harness: inout Harness) {
+        print("\n[缩放门控] 自识别捏合事件放行")
+        let delegate = AppDelegate()
+        delegate.suppressOutputForTesting = true
+        delegate.suppressPersistenceForTesting = true
+        let down = CGEvent(mouseEventSource: nil, mouseType: .rightMouseDown,
+                           mouseCursorPosition: .zero, mouseButton: .right)!
+        down.setIntegerValueField(.mouseEventButtonNumber, value: 1)
+        _ = delegate.handle(event: down)
+        guard let synthetic = GestureZoom.post(magnification: 0.05, phase: .began) else {
+            harness.check(false, "能创建自识别捏合事件")
+            return
+        }
+        harness.check(SyntheticScroll.isMine(synthetic) &&
+                      delegate.handle(event: synthetic)?.toOpaque() ==
+                      Unmanaged.passUnretained(synthetic).toOpaque(),
+                      "isMine 捏合事件直接放行")
+        delegate.resetForTesting()
+    }
+
+    private static func wheelEvent(lines: Int32, continuous: Int64) -> CGEvent? {
+        guard let source = CGEventSource(stateID: .privateState),
+              let event = CGEvent(scrollWheelEvent2Source: source,
+                                  units: .line,
+                                  wheelCount: 1,
+                                  wheel1: lines,
+                                  wheel2: 0,
+                                  wheel3: 0) else { return nil }
+        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: continuous)
+        return event
     }
 
     private static func testBundleMetadata(_ harness: inout Harness) {

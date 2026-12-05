@@ -57,6 +57,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var leftLongPress = LeftLongPressState()
     private var longPressTimer: Timer?
     private var middlePasteSwallowUp = false
+    private var zoomEngine = ZoomEngine()
+    private var zoomTimer: Timer?
+    private var zoomRightHeld = false
 
     private var panButtonNumber: Int64 {
         get { triggerBinding.buttonNumber }
@@ -126,6 +129,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var postedKeyCountForTesting = 0
     private(set) var postedKeyForTesting: PostedKeyForTesting?
     private(set) var syntheticLeftClickCountForTesting = 0
+    private(set) var zoomFrameCountForTesting = 0
+    private(set) var lastZoomFrameForTesting: ZoomFrame?
 
     struct PostedKeyForTesting: Equatable {
         let keyCode: Int64
@@ -155,6 +160,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         middlePasteSwallowUp = false
         cancelPan()
         stopAllInertia()
+        stopZoom()
         replayGuardUntil = 0
         updateMenu()
     }
@@ -198,6 +204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         trustActivationObserver = nil
         closeCaptureWindow()
         cancelLongPress()
+        stopZoom()
         cancelPan()
         stopAllInertia()
         destroyTap()
@@ -692,6 +699,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             closeCaptureWindow()
             cancelLongPress()
             middlePasteSwallowUp = false
+            stopZoom()
             cancelPan()
             stopAllInertia()
             if tap != nil { destroyTap() }
@@ -785,6 +793,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         closeCaptureWindow()
         cancelLongPress()
         middlePasteSwallowUp = false
+        stopZoom()
         cancelPan()
         stopAllInertia()
     }
@@ -817,8 +826,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         switch event.type {
         case .scrollWheel:
-            // 滚轮平滑/惯性已移除：即使被直接调用也原样放行，零合成。
-            return Unmanaged.passUnretained(event)
+            return handleZoomScroll(event)
         case .leftMouseDown, .leftMouseUp, .leftMouseDragged,
              .rightMouseDown, .rightMouseUp, .rightMouseDragged,
              .otherMouseDown, .otherMouseUp, .otherMouseDragged,
@@ -1229,8 +1237,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func zoomWheelPoints(_ event: CGEvent) -> Double {
+        let continuous = event.getIntegerValueField(.scrollWheelEventIsContinuous)
+        let line = Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis1))
+        let point = Double(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1))
+        if continuous == 0 {
+            return line * ZoomEngine.pointsPerDetent
+        }
+        return point != 0 ? point : line * ZoomEngine.pointsPerDetent
+    }
+
+    private func handleZoomScroll(_ event: CGEvent) -> Unmanaged<CGEvent>? {
+        guard enabled, zoomRightHeld else {
+            return Unmanaged.passUnretained(event)
+        }
+        let frames = zoomEngine.consume(wheelPoints: zoomWheelPoints(event),
+                                        at: CACurrentMediaTime())
+        postZoomFrames(frames)
+        startZoomTimerIfNeeded()
+        return nil
+    }
+
+    private func postZoomFrames(_ frames: [ZoomFrame]) {
+        for frame in frames {
+            zoomFrameCountForTesting += 1
+            lastZoomFrameForTesting = frame
+            guard let event = GestureZoom.post(magnification: frame.magnification,
+                                               phase: frame.phase) else { continue }
+            guard !suppressOutputForTesting else { continue }
+            event.post(tap: .cgSessionEventTap)
+            syntheticPostCount += 1
+        }
+    }
+
+    private func startZoomTimerIfNeeded() {
+        guard zoomTimer == nil else { return }
+        let timer = Timer(timeInterval: ZoomEngine.frameInterval, repeats: true) { [weak self] _ in
+            self?.flushZoom(at: CACurrentMediaTime())
+        }
+        timer.tolerance = 0.002
+        RunLoop.main.add(timer, forMode: .common)
+        zoomTimer = timer
+    }
+
+    private func flushZoom(at now: TimeInterval) {
+        postZoomFrames(zoomEngine.flush(at: now))
+        if !zoomEngine.isActive {
+            zoomTimer?.invalidate()
+            zoomTimer = nil
+        }
+    }
+
+    private func stopZoom() {
+        zoomTimer?.invalidate()
+        zoomTimer = nil
+        zoomEngine.cancel()
+        zoomRightHeld = false
+    }
+
     private func handleMouse(_ event: CGEvent) -> Unmanaged<CGEvent>? {
         guard enabled else { return Unmanaged.passUnretained(event) }
+
+        if event.type == .rightMouseDown { zoomRightHeld = true }
+        if event.type == .rightMouseUp { zoomRightHeld = false }
 
         let button = event.getIntegerValueField(.mouseEventButtonNumber)
         let point = event.location
