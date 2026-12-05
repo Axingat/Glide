@@ -4123,6 +4123,7 @@ enum SelfTest {
                       delegate.syntheticPostCount > beforeLeftDrag,
                       "leftMouseDragged 放行且产生滚动",
                       "posts=\(delegate.syntheticPostCount - beforeLeftDrag)")
+        delegate.drainGridForSelfTest()
 
         let beforeOtherDrag = delegate.syntheticPostCount
         let otherDrag = CGEvent(mouseEventSource: nil, mouseType: .otherMouseDragged,
