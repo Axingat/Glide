@@ -1068,6 +1068,29 @@ enum DebugPan {
     }
 }
 
+struct ProbeCache {
+    var ttl: TimeInterval
+    private var entries: [String: (time: TimeInterval, result: ScrollProbeResult)] = [:]
+
+    init(ttl: TimeInterval = 45) {
+        self.ttl = ttl
+    }
+
+    mutating func put(_ key: String, _ result: ScrollProbeResult, now: TimeInterval) {
+        entries[key] = (now, result)
+    }
+
+    mutating func get(_ key: String, now: TimeInterval) -> ScrollProbeResult? {
+        guard let entry = entries[key], now - entry.time <= ttl else { return nil }
+        return entry.result
+    }
+}
+
+enum ProbeLaunchDecision: Equatable {
+    case cached(ScrollProbeResult)
+    case probe
+}
+
 /// 光标下目标的 AX 滚动能力探测。所有 AX 调用在后台队列，主线程只拿结果。
 enum ScrollProbe {
     struct Report {
@@ -1080,19 +1103,10 @@ enum ScrollProbe {
         let error: String?
     }
 
-    private struct CacheEntry {
-        let result: ScrollProbeResult
-        let horizontal: Bool
-        let vertical: Bool
-        let chain: [String]
-        let time: TimeInterval
-    }
-
     private static let queue = DispatchQueue(label: "local.wheel-inertia.ax-probe",
                                              qos: .userInitiated)
     private static let cacheLock = NSLock()
-    private static var cache: [String: CacheEntry] = [:]
-    private static let cacheLifetime: TimeInterval = 1.0
+    private static var cache = ProbeCache(ttl: 45)
     private static let timeout: TimeInterval = 0.08
 
     /// 纯判定：AX 没有滚动条/range 但有滚动区域时是 rangeUnknown（Orca/Electron 常见）。
@@ -1114,11 +1128,65 @@ enum ScrollProbe {
         return "\(role) \(flags)"
     }
 
+    static func flags(for result: ScrollProbeResult) -> (horizontal: Bool, vertical: Bool) {
+        switch result {
+        case .horizontalOnly: return (true, false)
+        case .verticalOnly: return (false, true)
+        case .both: return (true, true)
+        case .none, .rangeUnknown: return (false, false)
+        }
+    }
+
+    /// 按 App（pid + bundle id）缓存；用 WindowServer 找光标下窗口，不调用 AX。
+    static func appKey(at point: CGPoint) -> String {
+        if let windows = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] {
+            for info in windows {
+                let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 1
+                guard layer == 0,
+                      let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                      let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                      bounds.contains(point) else { continue }
+                let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
+                let bundle = NSRunningApplication(processIdentifier: pid_t(pid))?.bundleIdentifier
+                    ?? "pid:\(pid)"
+                return "\(pid):\(bundle)"
+            }
+        }
+        if let front = NSWorkspace.shared.frontmostApplication {
+            return "\(front.processIdentifier):\(front.bundleIdentifier ?? "unknown")"
+        }
+        return "unknown"
+    }
+
+    static func cachedResult(forAppKey key: String,
+                             now: TimeInterval = CACurrentMediaTime()) -> ScrollProbeResult? {
+        cacheLock.lock()
+        let result = cache.get(key, now: now)
+        cacheLock.unlock()
+        return result
+    }
+
+    static func cachedResult(at point: CGPoint,
+                             now: TimeInterval = CACurrentMediaTime())
+        -> (key: String, result: ScrollProbeResult)? {
+        let key = appKey(at: point)
+        guard let result = cachedResult(forAppKey: key, now: now) else { return nil }
+        return (key, result)
+    }
+
+    static func launchDecision(cachedResult: ScrollProbeResult?) -> ProbeLaunchDecision {
+        if let cachedResult { return .cached(cachedResult) }
+        return .probe
+    }
+
     /// 异步探测；60ms 后台预算 + 80ms 主线程兜底，绝不阻塞事件 tap。
     static func request(point: CGPoint,
                         completion: @escaping (ScrollProbeResult, Report) -> Void) {
-        let box = CompletionBox(completion: completion)
         let started = CACurrentMediaTime()
+        let box = CompletionBox(completion: completion)
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout) {
             box.finish(.both, Report(result: .both,
                                      horizontal: false,
@@ -1183,21 +1251,17 @@ enum ScrollProbe {
                           cacheHit: false, error: "no AX element")
         }
 
-        var pid: pid_t = 0
-        _ = AXUIElementGetPid(startElement, &pid)
-        let key = "\(pid)-\(CFHash(startElement))"
+        let key = appKey(at: point)
         let now = CACurrentMediaTime()
-        cacheLock.lock()
-        if let entry = cache[key], now - entry.time <= cacheLifetime {
-            cacheLock.unlock()
-            return Report(result: entry.result,
-                          horizontal: entry.horizontal,
-                          vertical: entry.vertical,
-                          chain: entry.chain + ["cache hit \(String(format: "%.0f", (now - entry.time) * 1000))ms"],
+        if let cached = cachedResult(forAppKey: key, now: now) {
+            let flags = self.flags(for: cached)
+            return Report(result: cached,
+                          horizontal: flags.horizontal,
+                          vertical: flags.vertical,
+                          chain: ["cache hit app=\(key)"],
                           duration: CACurrentMediaTime() - started,
                           cacheHit: true, error: nil)
         }
-        cacheLock.unlock()
 
         var horizontal = false
         var vertical = false
@@ -1227,9 +1291,7 @@ enum ScrollProbe {
                             duration: CACurrentMediaTime() - started,
                             cacheHit: false, error: nil)
         cacheLock.lock()
-        cache[key] = CacheEntry(result: result, horizontal: horizontal,
-                                vertical: vertical, chain: report.chain,
-                                time: CACurrentMediaTime())
+        cache.put(key, result, now: CACurrentMediaTime())
         cacheLock.unlock()
         return report
     }
@@ -1747,6 +1809,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var buttonCapture = ButtonCapture()
     private var debugLastPoint: CGPoint?
     private var gestureGeneration = 0
+    private var gestureStartTime: CFAbsoluteTime?
+    private var firstActionReported = false
     private(set) var syntheticPostCount = 0
 
     private var statusItem: NSStatusItem!
@@ -2451,20 +2515,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 panDownEvent = event.copy()
                 gestureGeneration += 1
                 let generation = gestureGeneration
+                gestureStartTime = CACurrentMediaTime()
+                firstActionReported = false
                 if panMachine.config.axisLock == .target {
-                    DebugPan.log("probe start point=(\(point.x),\(point.y))")
-                    ScrollProbe.request(point: point) { [weak self] result, report in
-                        guard let self, self.gestureGeneration == generation else { return }
-                        self.panMachine.applyProbe(result)
-                        DebugPan.log(String(format: "probe result=%@ h=%@ v=%@ cache=%@ duration=%.1fms error=%@",
-                                            result.title,
-                                            report.horizontal ? "yes" : "no",
-                                            report.vertical ? "yes" : "no",
-                                            report.cacheHit ? "yes" : "no",
-                                            report.duration * 1000,
-                                            report.error ?? "-"))
-                        for line in report.chain.prefix(8) {
-                            DebugPan.log("probe chain: \(line)")
+                    let start = CACurrentMediaTime()
+                    let cached = ScrollProbe.cachedResult(at: point)
+                    switch ScrollProbe.launchDecision(cachedResult: cached?.result) {
+                    case .cached(let result):
+                        panMachine.applyProbe(result)
+                        DebugPan.log(String(format: "probe cache hit app=%@ result=%@ elapsed=%.1fms",
+                                            cached?.key ?? "unknown", result.title,
+                                            (CACurrentMediaTime() - start) * 1000))
+                    case .probe:
+                        // 没有缓存：先自由两轴，保证第一帧立刻动；探测在后台。
+                        panMachine.applyProbe(.none)
+                        DebugPan.log(String(format: "probe default=none/free (no cache) elapsed=%.1fms",
+                                            (CACurrentMediaTime() - start) * 1000))
+                        DebugPan.log("probe start point=(\(point.x),\(point.y))")
+                        ScrollProbe.request(point: point) { [weak self] result, report in
+                            guard let self, self.gestureGeneration == generation else { return }
+                            self.panMachine.applyProbe(result)
+                            if DebugPan.enabled {
+                                DebugPan.log(String(format: "probe result=%@ h=%@ v=%@ cache=%@ duration=%.1fms error=%@",
+                                                    result.title,
+                                                    report.horizontal ? "yes" : "no",
+                                                    report.vertical ? "yes" : "no",
+                                                    report.cacheHit ? "yes" : "no",
+                                                    report.duration * 1000,
+                                                    report.error ?? "-"))
+                                for line in report.chain.prefix(8) {
+                                    DebugPan.log("probe chain: \(line)")
+                                }
+                            }
                         }
                     }
                 }
@@ -2698,6 +2780,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func postPanActions(_ actions: [PanMachine.Action]) {
+        if DebugPan.enabled, !firstActionReported, !actions.isEmpty,
+           let start = gestureStartTime {
+            firstActionReported = true
+            DebugPan.log(String(format: "first action after %.2fms (probe not waited)",
+                                (CACurrentMediaTime() - start) * 1000))
+        }
         for action in actions {
             switch action {
             case .scroll(let axis, let delta, let phase):
@@ -3002,6 +3090,7 @@ enum SelfTest {
         testAxisLock(&harness)
         testTargetPolicy(&harness)
         testProbeClassification(&harness)
+        testFirstActionAndBackfill(&harness)
         testSequenceRebuild(&harness)
         testPanCancelAndReverse(&harness)
         printGlideTable()
@@ -3940,6 +4029,65 @@ enum SelfTest {
             }
         }
         return stats
+    }
+
+    private static func testFirstActionAndBackfill(_ harness: inout Harness) {
+        print("\n[首帧] 不依赖 probe / 判定期补发 / 缓存 TTL")
+
+        // 默认（无缓存）自由两轴：第一个移动事件就出动作，不等 probe。
+        var immediate = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                       invert: false,
+                                                       naturalScrolling: true,
+                                                       axisLock: .target))
+        _ = immediate.mouseDown(button: 3, at: point(100, 100), timestamp: 0)
+        immediate.applyProbe(.none)
+        let first = immediate.mouseMoved(to: point(100, 100),
+                                         rawDelta: CGSize(width: 6, height: 0),
+                                         timestamp: 0.001)
+        harness.check(!first.isEmpty,
+                      "无缓存/默认 none → 第一个移动事件立即出动作",
+                      "\(first)")
+
+        // 判定期 3+3 pt：前 3 pt 不丢，第二个事件按主轴补发 6 pt。
+        var backfill = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                     invert: false,
+                                                     naturalScrolling: true,
+                                                     axisLock: .target))
+        _ = backfill.mouseDown(button: 3, at: point(100, 100), timestamp: 0)
+        backfill.applyProbe(.both)
+        let before = backfill.mouseMoved(to: point(100, 100),
+                                         rawDelta: CGSize(width: 3, height: 0),
+                                         timestamp: 0.001)
+        let after = backfill.mouseMoved(to: point(100, 100),
+                                        rawDelta: CGSize(width: 3, height: 0),
+                                        timestamp: 0.002)
+        var emitted = before + after
+        if case .finish(let upActions, _) = backfill.mouseUp(button: 3,
+                                                              at: point(100, 100),
+                                                              rawDelta: .zero,
+                                                              timestamp: 0.003) {
+            emitted += upActions
+        }
+        let stats = sequenceStats(emitted, axis: .horizontal)
+        harness.check(before.isEmpty && !after.isEmpty,
+                      "3+3 pt 判定期：第二个事件补发首个 began",
+                      "before=\(before) after=\(after)")
+        harness.check(abs(abs(stats.total) - 6) < 0.001,
+                      "判定期位移守恒 6 pt",
+                      "total=\(stats.total)")
+
+        var cache = ProbeCache(ttl: 45)
+        cache.put("app:demo", .none, now: 100)
+        harness.check(cache.get("app:demo", now: 100) == ScrollProbeResult.none,
+                      "App 缓存 0s 命中")
+        harness.check(cache.get("app:demo", now: 144) == ScrollProbeResult.none,
+                      "App 缓存 44s 命中")
+        harness.check(cache.get("app:demo", now: 146) == nil,
+                      "App 缓存超过 45s 失效")
+        harness.check(ScrollProbe.launchDecision(cachedResult: ScrollProbeResult.none) == .cached(ScrollProbeResult.none),
+                      "有缓存时走缓存分支，不启动探测")
+        harness.check(ScrollProbe.launchDecision(cachedResult: nil) == .probe,
+                      "无缓存时才启动后台探测")
     }
 
     private static func testSequenceRebuild(_ harness: inout Harness) {
