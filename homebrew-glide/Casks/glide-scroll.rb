@@ -1,5 +1,5 @@
 # 未公证分发：Homebrew 7 已移除 --no-quarantine，安装后按下述 caveats 清 quarantine。
-cask "glide" do
+cask "glide-scroll" do
   version "1.1"
   sha256 "f7fbf3af0bef218abb486c5753a12ede343389ce74f229287865ff9d94f638a9"
 

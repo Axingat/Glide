@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 
 APP="Glide.app"
 DIST="dist"
-CASK="homebrew-glide/Casks/glide.rb"
+CASK="homebrew-glide/Casks/glide-scroll.rb"
 
 ./build.sh
 
