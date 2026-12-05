@@ -1,9 +1,9 @@
-# Wheel Inertia（惯性滚轮 + 侧键横滚）
+# Wheel Inertia（惯性滚轮 + 侧键 2D 平移）
 
 给普通鼠标加上接近 iOS `UIScrollView` 的手感：
 
 1. **滚轮惯性**：滚轮甩一下，内容按指数曲线继续滑并减速；不是固定的「每帧乘 0.94」。
-2. **侧键横滚**：按住鼠标「后退」侧键 + 左右移动，模拟横向滑动；松手后接同一套惯性。短按不动仍然触发浏览器后退。
+2. **侧键 2D 平移**：按住鼠标「后退」侧键 + 上下/左右移动，模拟触控板双轴滚动；松手后两轴各自接同一套惯性。短按不动仍然触发浏览器后退。
 
 - macOS 13+ / arm64
 - Swift + AppKit，菜单栏常驻（`LSUIElement`，无 Dock 图标）
@@ -45,8 +45,8 @@ codesign -dv "Wheel Inertia.app"
 | 最大速度 | 惯性速度上限，2–16 pt/ms，默认 8（≈8000 pt/s） |
 | 停止阈值 | 低于该速度即停，1–50 pt/s，默认 5 pt/s（=0.005 pt/ms） |
 | 后退键 buttonNumber | 哪个 `otherMouse` 键号被当作「后退」；常见 3 / 4 / 8 |
-| 侧键灵敏度 | 鼠标移动 1 点对应横向滚动多少点，0.5×–3.0×，默认 1.25× |
-| 侧键反向 | **默认开启**：向右拖 = 向左滚（内容跟手）；关掉则向右滚 |
+| 侧键灵敏度（两轴） | 鼠标移动 1 点对应两轴各滚动多少点，0.5×–3.0×，默认 1.25× |
+| 平移方向反转 | **默认关**。方向由系统「自然滚动」决定；打开后两轴同时反相 |
 | 恢复默认 | 全部参数复位（标准档、0.50、8、5 pt/s、侧键默认） |
 
 设置保存在 `UserDefaults`（bundle id `local.wheel-inertia`），重启保留。旧版的 `speedMultiplier` / `decay` 参数不再使用。
@@ -58,6 +58,7 @@ defaults write local.wheel-inertia decelerationRate -float 0.99
 defaults write local.wheel-inertia wheelSensitivity -float 0.35
 defaults write local.wheel-inertia maxVelocity -float 8
 defaults write local.wheel-inertia stopSpeed -float 5
+defaults write local.wheel-inertia panDirectionInvert -bool true
 ```
 
 ## 物理模型（UIScrollView 语义）
@@ -73,7 +74,9 @@ defaults write local.wheel-inertia stopSpeed -float 5
   - 若这帧跨过停止阈值 `|v| < 0.005 pt/ms`，位移只积分到精确停止时刻，然后停。
 - 定时器只决定发事件的节奏（约 120 Hz）；物理不假设帧率。60/120/240 Hz 下同一条轨迹的总位移一致，自测已验证。
 - 合成事件保持：`continuous=1`、像素单位 `PointDeltaAxis1/2`、momentum `began/changed/ended`、UserData 魔数 + owner 标记。
-- 侧键平移松手速度从 pt/s 换算成 pt/ms，沿用同一 rate / 阈值 / 最大速度；直接拖动阶段仍用 `scrollPhase` began→changed→ended。
+- 侧键平移是二维的：水平/垂直各一个独立 `InertiaEngine`，同一套 rate/阈值/封顶；哪个轴松手时有速度就滑哪个，两轴互不影响。
+- 直接拖动阶段两轴都用 `scrollPhase` began→changed→ended（哪轴先动哪轴先 began）；松手速度从 pt/s 换算成 pt/ms。
+- 方向读全局 `com.apple.swipescrolldirection`：1=自然。自然时鼠标上移 = 触控板双指上推方向，右移 = 内容跟手向左滚；缺键按自然=1。「平移方向反转」覆盖两轴。
 
 ### 参考数表（自测实际输出）
 
@@ -87,17 +90,17 @@ defaults write local.wheel-inertia stopSpeed -float 5
 
 同样初速 2 pt/ms、300 ms 内，60/120/240 Hz 三档总位移均为 `451.066323 pt`（相对误差 < 0.5%）。
 
-## 侧键横滚怎么用
+## 侧键 2D 平移怎么用
 
 1. **短按不动**（移动 < 3 点且 < 250 ms）：按下被吞掉，松开时把原来的后退点击重放一次，浏览器照旧后退。
-2. **按住并左右移动**（超过 3 点）：进入平移模式，按移动方向合成横向滚动；默认**向右拖 = 向左滚**（内容跟着手走），关掉「侧键反向」则翻回向右滚。
-3. **松开**：发 `ended`；如果松手时还有速度，用与滚轮相同的 rate/阈值/上限继续水平惯性。
-4. **长按但零移动**（≥ 250 ms 仍 < 3 点）：按平移处理，发空的 `began/ended`，**不触发后退**。
+2. **按住并上下/左右移动**（超过 3 点）：进入 2D 平移模式，两轴各自合成连续滚动；方向跟随系统「自然滚动」，可用「平移方向反转」整体反相。
+3. **松开**：两轴各发 `ended`；如果某轴还有速度，该轴用与滚轮相同的 rate/阈值/上限继续惯性，另一个轴不受影响。
+4. **长按但零移动**（≥ 250 ms 仍 < 3 点）：按平移处理，两轴发空的 `began/ended`，**不触发后退**。
 5. **前进侧键及其他鼠标键**：完全不拦截、不合成。
 
-### 升级迁移
+### 升级说明
 
-升级后第一次启动会把「侧键反向」强制置为开启一次（`settingsVersion` 写为 1），保证旧机器上持久化的 `false` 不会挡住新默认。迁移只写 `panReverse` 和 `settingsVersion` 两个键，其他设置不动；之后你手动切换会正常保留，不会被再次覆盖。
+「侧键反向」已改名为「平移方向反转」，使用新键 `panDirectionInvert`，**默认关**；方向改由系统自然滚动决定。旧的 `panReverse` / `settingsVersion` 不再读取，所以旧机器上持久化的旧值不会挡住新默认；其他设置不受影响。
 
 ### 确认后退键 buttonNumber
 
@@ -138,14 +141,16 @@ defaults write local.wheel-inertia backButtonNumber -int 5
 6. 换触控板滚动：应完全保持原生手感，没有额外惯性。
 7. 菜单关掉「启用 Wheel Inertia」：再拨轮应立即恢复一格一格，App 不再拦截任何事件。
 
-### B. 侧键横滚
+### B. 侧键 2D 平移
 
-1. 打开一个可横向滚动的区域（Safari 宽网页/表格、Preview 横向 PDF、Finder 图标视图）。
-2. 按住鼠标「后退」侧键不放，向右移动鼠标，再向左移动。
-3. 期望：默认向右拖时内容向右跟手（视口向左滚），松手后同方向再滑一段并指数减速；关掉「侧键反向」后方向反过来。
-4. 快速短按后退键（不移动）：浏览器应照旧后退。
-5. 按住后退键 + 移动 1 秒再松开：不应触发浏览器后退。
-6. 按「前进」侧键：行为完全不变。
+1. 打开一个可横向/纵向滚动的区域（Safari 宽网页/长网页、Preview PDF、Finder 列表或图标视图）。
+2. 按住鼠标「后退」侧键不放，先向右/左移动，再向上/下移动。
+3. 期望：水平与垂直都能滚动；自然滚动开启时方向跟手（向右拖=内容右移/视口左滚，向上拖=内容上移/视口下滚）；松手后两轴各自按指数减速，哪轴有速度滑哪轴。
+4. 在系统设置里切换「自然滚动」，重按后退键再试：两轴方向应自动反过来。
+5. 打开菜单「平移方向反转」：两轴方向同时反过来；再关掉恢复。
+6. 快速短按后退键（不移动）：浏览器应照旧后退。
+7. 按住后退键 + 移动 1 秒再松开：不应触发浏览器后退。
+8. 按「前进」侧键：行为完全不变。
 
 若完全没有反应：先确认菜单第一行是 `✅ 辅助功能已授权`；再用 `--debug-buttons` 确认后退键号；最后检查是否被 Mos 等工具占用。
 
@@ -161,7 +166,9 @@ defaults write local.wheel-inertia backButtonNumber -int 5
 - **远程控制 / 虚拟机**：注入的滚轮事件可能被视为连续或非连续，取决于宿主。
 - **鼠标移动事件开销**：启用后 tap 的 mask 包含 `mouseMoved`（侧键平移需要），普通移动会被逐事件检查后原样放行。
 - **键号配错**：如果把自己的「前进」键号填成后退键，前进键就会按后退逻辑处理；改回正确键号即可。
-- **升级后旧手感参数不生效**：旧版 `speedMultiplier` / `decay` 已弃用，新版使用 `decelerationRate` / `wheelSensitivity` 等键。
+- **升级后旧手感参数不生效**：旧版 `speedMultiplier` / `decay` 已弃用；`panReverse` 也改成了新的 `panDirectionInvert`（默认关），方向改由自然滚动决定。
+- **自然滚动是全局设置**：切换系统「自然滚动」后，下一次按后退键生效，不需要重启 App。
+- **两轴灵敏度共用**：侧键灵敏度同时作用于上下和左右，没有额外垂直系数。
 
 ## 明确不做
 
