@@ -89,6 +89,14 @@ enum MomentumPhase: Int64 {
     case ended = 3
 }
 
+enum MomentumGate {
+    /// gesture momentum 不允许 0 delta 的 changed；ended 只在已有序列时发一次。
+    static func shouldPost(pixels: Int, phase: MomentumPhase, begun: Bool) -> Bool {
+        if phase == .ended { return begun }
+        return pixels != 0
+    }
+}
+
 struct InertiaFrame {
     let delta: Double          // 本帧应滚动的点数（水平轴内部以「向右为正」）
     let axis: ScrollAxis       // 本帧作用的轴
@@ -247,6 +255,49 @@ enum PassthroughMode: String, CaseIterable {
         case .automatic:
             return probe == .rangeUnknown ? .wheelGrid : .gesture
         }
+    }
+}
+
+/// 把累计位移按固定 tick 排空的纯模型；App 的 grid timer 使用同一逻辑。
+struct GridPacer {
+    let interval: TimeInterval
+    private(set) var pendingHorizontal = 0.0
+    private(set) var pendingVertical = 0.0
+    private(set) var firstTickSent = false
+
+    init(interval: TimeInterval = 0.008) {
+        self.interval = interval
+    }
+
+    var pendingMagnitude: Double {
+        abs(pendingHorizontal) + abs(pendingVertical)
+    }
+
+    mutating func add(_ horizontal: Double, _ vertical: Double) -> Bool {
+        guard abs(horizontal) + abs(vertical) > 0.0001 else { return false }
+        pendingHorizontal += horizontal
+        pendingVertical += vertical
+        if !firstTickSent {
+            firstTickSent = true
+            return true
+        }
+        return false
+    }
+
+    mutating func drain(forceFirst: Bool) -> (horizontal: Int, vertical: Int) {
+        var h = Int(pendingHorizontal.rounded(.towardZero))
+        var v = Int(pendingVertical.rounded(.towardZero))
+        if forceFirst {
+            if h == 0, abs(pendingHorizontal) >= 0.0001 {
+                h = pendingHorizontal > 0 ? 1 : -1
+            }
+            if v == 0, abs(pendingVertical) >= 0.0001 {
+                v = pendingVertical > 0 ? 1 : -1
+            }
+        }
+        pendingHorizontal -= Double(h)
+        pendingVertical -= Double(v)
+        return (h, v)
     }
 }
 
@@ -1937,6 +1988,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var gestureStartTime: CFAbsoluteTime?
     private var lastEmitTime: CFAbsoluteTime?
     private var firstActionReported = false
+    private var gridTimer: Timer?
+    private var gridPacer = GridPacer()
+    private var gestureInputHorizontal = 0.0
+    private var gestureInputVertical = 0.0
+    private var gestureEmittedHorizontal = 0.0
+    private var gestureEmittedVertical = 0.0
     private(set) var syntheticPostCount = 0
 
     private var statusItem: NSStatusItem!
@@ -2683,6 +2740,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 lastEmitTime = nil
                 firstActionReported = false
                 gestureProbeResult = nil
+                gridPacer = GridPacer()
+                gestureInputHorizontal = 0
+                gestureInputVertical = 0
+                gestureEmittedHorizontal = 0
+                gestureEmittedVertical = 0
                 if panMachine.config.axisLock == .target {
                     let start = CACurrentMediaTime()
                     let cached = ScrollProbe.cachedResult(at: point)
@@ -2706,9 +2768,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         ScrollProbe.request(point: point) { [weak self] result, report in
                             guard let self, self.gestureGeneration == generation,
                                   self.panMachine.isActive else { return }
+                            let previousMode = self.gestureEmitMode
                             self.gestureProbeResult = result
                             self.gestureEmitMode = self.passthroughMode.resolve(probe: result)
                             self.panMachine.applyProbe(result)
+                            if previousMode == .gesture && self.gestureEmitMode == .wheelGrid {
+                                self.switchGestureToGrid()
+                            }
                             if DebugPan.enabled {
                                 DebugPan.log(String(format: "probe result=%@ emit=%@ h=%@ v=%@ cache=%@ duration=%.1fms error=%@",
                                                     result.title,
@@ -2736,6 +2802,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard button == panMachine.config.buttonNumber, panMachine.isActive else {
                 return Unmanaged.passUnretained(event)
             }
+            let upInput = internalGridDelta(raw)
+            gestureInputHorizontal += upInput.0
+            gestureInputVertical += upInput.1
             let result = panMachine.mouseUp(button: button,
                                             at: point,
                                             rawDelta: raw,
@@ -2764,7 +2833,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 replayTriggerClick(down: downEvent, up: event)
                 return nil
             case .finish(let actions, let releaseVelocity):
-                postPanActions(actions)
+                if gestureEmitMode == .wheelGrid {
+                    addGridPending(upInput.0, upInput.1)
+                } else {
+                    postPanActions(actions)
+                    recordGestureEmission(actions)
+                }
                 var started = false
                 horizontalAxis.remainder = 0
                 horizontalAxis.momentumBegun = false
@@ -2780,7 +2854,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                              timestamp: timestamp) {
                     started = true
                 }
-                if started { startStepTimer() }
+                if started {
+                    if gestureEmitMode == .wheelGrid { startGridTimer() }
+                    else { startStepTimer() }
+                }
                 return nil
             }
 
@@ -2797,10 +2874,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                     point.x, point.y, raw.width, raw.height))
                 debugLastPoint = point
             }
+            let input = internalGridDelta(raw)
+            gestureInputHorizontal += input.0
+            gestureInputVertical += input.1
             let actions = panMachine.mouseMoved(to: point,
                                                 rawDelta: raw,
                                                 timestamp: timestamp)
-            postPanActions(actions)
+            if gestureEmitMode == .wheelGrid {
+                addGridPending(input.0, input.1)
+            } else {
+                postPanActions(actions)
+                recordGestureEmission(actions)
+            }
             return nil
 
         case .mouseMoved:
@@ -2812,10 +2897,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                     point.x, point.y, raw.width, raw.height))
                 debugLastPoint = point
             }
+            let input = internalGridDelta(raw)
+            gestureInputHorizontal += input.0
+            gestureInputVertical += input.1
             let actions = panMachine.mouseMoved(to: point,
                                                 rawDelta: raw,
                                                 timestamp: timestamp)
-            postPanActions(actions)
+            if gestureEmitMode == .wheelGrid {
+                addGridPending(input.0, input.1)
+            } else {
+                postPanActions(actions)
+                recordGestureEmission(actions)
+            }
             return Unmanaged.passUnretained(event)
 
         default:
@@ -2867,13 +2960,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             runtime.momentumBegun = true
             postMomentum(axis: axis, deltaPoints: pixels, phase: .began)
-        } else {
+        } else if MomentumGate.shouldPost(pixels: pixels, phase: .changed, begun: true) {
             postMomentum(axis: axis, deltaPoints: pixels, phase: .changed)
         }
 
         if frame.isFinal {
             runtime.remainder = 0
-            postMomentum(axis: axis, deltaPoints: 0, phase: .ended)
+            if MomentumGate.shouldPost(pixels: 0, phase: .ended,
+                                       begun: runtime.momentumBegun) {
+                postMomentum(axis: axis, deltaPoints: 0, phase: .ended)
+            }
             runtime.momentumBegun = false
         }
     }
@@ -2905,6 +3001,109 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .horizontal: panHorizontalRemainder = 0
         case .vertical: panVerticalRemainder = 0
         }
+    }
+
+    private func internalGridDelta(_ raw: CGSize) -> (Double, Double) {
+        let c = panMachine.config
+        return (Double(raw.width) * c.sensitivity * c.horizontalSign,
+                Double(raw.height) * c.sensitivity * c.verticalSign)
+    }
+
+    private func recordGestureEmission(_ actions: [PanMachine.Action]) {
+        for action in actions {
+            // Ended 的 delta 为 0；began/changed 才代表位移。
+            if case .scroll(let axis, let delta, let phase) = action, phase != .ended {
+                if axis == .horizontal { gestureEmittedHorizontal += delta }
+                else { gestureEmittedVertical += delta }
+            }
+        }
+    }
+
+    private func startGridTimer() {
+        guard gridTimer == nil else { return }
+        let timer = Timer(timeInterval: gridPacer.interval, repeats: true) { [weak self] _ in
+            self?.gridTimerFired()
+        }
+        timer.tolerance = 0.001
+        RunLoop.main.add(timer, forMode: .common)
+        gridTimer = timer
+    }
+
+    private func stopGridTimer() {
+        gridTimer?.invalidate()
+        gridTimer = nil
+    }
+
+    private func addGridPending(_ horizontal: Double, _ vertical: Double) {
+        let first = gridPacer.add(horizontal, vertical)
+        if first { drainGrid(forceFirst: true) }
+        startGridTimer()
+    }
+
+    private func drainGrid(forceFirst: Bool) {
+        let p = gridPacer.drain(forceFirst: forceFirst)
+        guard p.horizontal != 0 || p.vertical != 0 else { return }
+
+        if DebugPan.enabled, !firstActionReported, let start = gestureStartTime {
+            firstActionReported = true
+            DebugPan.log(String(format: "first action after %.2fms (probe not waited) mode=wheelGrid",
+                                (CACurrentMediaTime() - start) * 1000))
+        }
+        if DebugPan.enabled {
+            DebugPan.log(String(format: "grid tick forceFirst=%@ emit=(%d,%d) pending=(%.3f,%.3f)",
+                                forceFirst ? "yes" : "no",
+                                p.horizontal, p.vertical,
+                                gridPacer.pendingHorizontal, gridPacer.pendingVertical))
+        }
+        if p.horizontal != 0 { postWheelGrid(axis: .horizontal, deltaPoints: p.horizontal) }
+        if p.vertical != 0 { postWheelGrid(axis: .vertical, deltaPoints: p.vertical) }
+    }
+
+    private func gridTimerFired() {
+        let now = CACurrentMediaTime()
+        stepGridAxis(&verticalAxis, axis: .vertical, now: now)
+        stepGridAxis(&horizontalAxis, axis: .horizontal, now: now)
+        drainGrid(forceFirst: false)
+
+        if !panMachine.isActive &&
+            !verticalAxis.engine.active && !horizontalAxis.engine.active &&
+            gridPacer.pendingMagnitude < 0.5 {
+            gridPacer = GridPacer()
+            stopGridTimer()
+        }
+    }
+
+    private func stepGridAxis(_ runtime: inout AxisRuntime,
+                              axis: ScrollAxis,
+                              now: TimeInterval) {
+        guard let frame = runtime.engine.step(now: now) else { return }
+        switch axis {
+        case .horizontal:
+            _ = gridPacer.add(frame.delta, 0)
+        case .vertical:
+            _ = gridPacer.add(0, frame.delta)
+        }
+        if frame.isFinal {
+            runtime.remainder = 0
+            runtime.momentumBegun = false
+        }
+    }
+
+    private func switchGestureToGrid() {
+        let unemittedH = gestureInputHorizontal - gestureEmittedHorizontal
+        let unemittedV = gestureInputVertical - gestureEmittedVertical
+        // 先收尾旧 gesture 序列，避免 Chromium 收到一个未结束的 began。
+        if panMachine.hasBegunHorizontal {
+            postGesture(axis: .horizontal, deltaPoints: 0, phase: .ended)
+        }
+        if panMachine.hasBegunVertical {
+            postGesture(axis: .vertical, deltaPoints: 0, phase: .ended)
+        }
+        DebugPan.log(String(format: "switch gesture→wheelGrid unemitted=(%.2f,%.2f)",
+                            unemittedH, unemittedV))
+        gridPacer = GridPacer()
+        addGridPending(unemittedH, unemittedV)
+        startGridTimer()
     }
 
     private func takeEmitInterval() -> Double {
@@ -3092,6 +3291,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 立刻停下两轴，并给目标 App 各补一个 momentum ended。
     private func stopAllInertia() {
         stopStepTimer()
+        stopGridTimer()
         stopAxis(&verticalAxis, axis: .vertical)
         stopAxis(&horizontalAxis, axis: .horizontal)
     }
@@ -3334,6 +3534,7 @@ enum SelfTest {
         testTargetPolicy(&harness)
         testProbeClassification(&harness)
         testFirstActionAndBackfill(&harness)
+        testGridPacer(&harness)
         testWheelGrid(&harness)
         testSequenceRebuild(&harness)
         testPanCancelAndReverse(&harness)
@@ -4273,6 +4474,52 @@ enum SelfTest {
             }
         }
         return stats
+    }
+
+    private static func testGridPacer(_ harness: inout Harness) {
+        print("\n[滚轮格定时] 首帧 / 切换补发 / 守恒 / 8ms")
+
+        var pacer = GridPacer(interval: 0.008)
+        harness.check(pacer.interval == 0.008,
+                      "grid tick 间隔 8ms")
+        harness.check(pacer.add(0.4, 0),
+                      "第一个输入要求立刻首 tick")
+        let first = pacer.drain(forceFirst: true)
+        harness.check(first.horizontal == 1 && first.vertical == 0,
+                      "首 tick 即使 <1px 也发出 1px",
+                      "\(first)")
+
+        // 切模式：输入 10、已发 4，剩余 6 在第一帧补发。
+        var switching = GridPacer()
+        _ = switching.add(10 - 4, 0)
+        let switched = switching.drain(forceFirst: true)
+        harness.check(switched.horizontal == 6,
+                      "gesture→wheelGrid 累计位移第一帧发出",
+                      "\(switched)")
+
+        // 定时排空：多 tick 后总位移守恒（整数输入）。
+        var drain = GridPacer()
+        _ = drain.add(12, -9)
+        var totalH = 0
+        var totalV = 0
+        for _ in 0..<20 {
+            let p = drain.drain(forceFirst: false)
+            totalH += p.horizontal
+            totalV += p.vertical
+        }
+        harness.check(totalH == 12 && totalV == -9,
+                      "定时器排空总位移守恒",
+                      "h=\(totalH) v=\(totalV)")
+
+        // 0/1px 拦截：changed 0 不发；ended 在 begun 时发一次。
+        harness.check(!MomentumGate.shouldPost(pixels: 0, phase: .changed, begun: true),
+                      "momentum 0 delta changed 不发")
+        harness.check(MomentumGate.shouldPost(pixels: 0, phase: .ended, begun: true),
+                      "momentum 低于阈值补一次 ended")
+        harness.check(!MomentumGate.shouldPost(pixels: 0, phase: .ended, begun: false),
+                      "未开始序列不补空 ended")
+        harness.check(MomentumGate.shouldPost(pixels: 1, phase: .changed, begun: true),
+                      ">=1px 的 momentum 正常")
     }
 
     private static func testWheelGrid(_ harness: inout Harness) {

@@ -103,7 +103,8 @@ defaults write local.wheel-inertia panButtonNumber -int 3
   - `both` / 探测失败 / 超时：走主导轴逻辑——累计 6 pt 后锁主轴，锁定前不发；次轴一律 0；每个事件次轴 >1.5×主轴且连续 3 个事件才切换。
   - `none`（无滚动条、无限画布、自绘滚动）：自由两轴都发，不限制斜移。
   - `rangeUnknown`（有 AXScrollArea 但 AX 没有 scrollbar/range，Orca/Electron 常见）：按自由两轴处理。
-  - `rangeUnknown` 在“穿透模式=自动”下改用**滚轮格**：`continuous=0`、像素 `PointDeltaAxis1/2`、无 scroll/momentum phase；Chromium 当普通滚动自己平滑，惯性按衰减 tick 继续发，不走 gesture/重建。
+  - `rangeUnknown` 在“穿透模式=自动”下改用**滚轮格**：`continuous=0`、像素 `PointDeltaAxis1/2`、无 scroll/momentum phase；Chromium 当普通滚动自己平滑，惯性也按 8ms tick 发，不走 gesture/重建。
+  - 滚轮格由固定 8ms timer 排空累计器；输入事件只累计，第一个输入立即出首 tick，gesture→wheelGrid 切换会把未发位移在第一帧补出，不再重过阈值。
   - 仍然是手势模式时，`none`/`rangeUnknown` **只在停顿后重建**：连续移动不重建；检测到上一帧到本帧 ≥120ms 无位移，下一帧才补 `ended` + 新 `began`，不重置累计位移/方向锁定/惯性。明确滚动条目标不重建。
   - 手势开始先用**同一 App（pid + bundle id）的缓存**立即定策略（TTL 45s）；没有缓存则先按自由两轴立即发，AX 探测在后台，结果只影响后续帧。菜单可手动选“主导轴”或“自由”绕过探测。
   - `both` 的 6 pt 判定期只累计不发送；判定完成后用 `.began` 把这 6 pt 按主轴补发，位移不丢。
@@ -119,7 +120,8 @@ pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'; open "Wheel Inertia.ap
 ```
 
 - 首行打印 `ax=` / `post=` / `natural=` / `axisLock=` / `passthrough=` / 平移按键和灵敏度；先确认 `ax=true` 且 `post=true`（没有就去菜单授权；ad-hoc 重建后授权可能失效）。`axisLock=target` 时还会打印 AX 探测结果/耗时/缓存。
-- 每帧 emit 行包含 `mode=gesture|wheelGrid`、axis、delta、连续/phase、`dt=` 帧间隔；另有 `gesture start mode=... entered=1`、`rebuild-sequence`、首个 action 耗时和 probe 完成耗时。
+- 每帧 emit 行包含 `mode=gesture|wheelGrid`、axis、delta、连续/phase、`dt=` 帧间隔；另有 `gesture start mode=... entered=1`、`grid tick`、`switch gesture→wheelGrid`、`rebuild-sequence`、首个 action 耗时和 probe 完成耗时。
+- gesture momentum 的 0 delta 不再发；低于阈值只补一次 ended，grid 模式完全没有 momentum phase，也不会空转。
 - 拖动时打印光标 `point=(x,y)` 与 `raw=(x,y)`（`kCGMouseEventDeltaX/Y` 原始相对位移）、`action ... pixels=`、实际发出的 `emit gesture ... point1= point2= scrollPhase=`，以及被吞的 `swallow down/up/drag button=`。
 - 在 Finder 列视图末端复现时，日志能直接分开：
   - 有 `emit gesture axis=horizontal ... point2=负`（自然=0 右拖）但 Finder 不动 → 事件已发，末端边界；
