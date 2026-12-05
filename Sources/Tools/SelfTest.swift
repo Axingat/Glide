@@ -88,6 +88,8 @@ enum SelfTest {
         testWheelPassThroughWhenTriggerUp(&harness)
         testWheelSwallowedWhenTriggerDown(&harness)
         testSyntheticZoomNotSwallowed(&harness)
+        testCommandScrollShape(&harness)
+        testCommandScrollModeGate(&harness)
         testBundleMetadata(&harness)
         testAsyncLog(&harness)
         testSettingsDomainMigration(&harness)
@@ -571,6 +573,45 @@ enum SelfTest {
                                   wheel3: 0) else { return nil }
         event.setIntegerValueField(.scrollWheelEventIsContinuous, value: continuous)
         return event
+    }
+
+    private static func testCommandScrollShape(_ harness: inout Harness) {
+        print("\n[缩放退路] ⌘+滚轮事件形状")
+        guard let event = CommandScrollZoom.post(points: 12) else {
+            harness.check(false, "能创建 ⌘+滚轮事件")
+            return
+        }
+        harness.check(event.getIntegerValueField(.scrollWheelEventIsContinuous) == 1,
+                      "continuous = 1")
+        harness.check(event.getIntegerValueField(.scrollWheelEventScrollPhase) == 0 &&
+                      event.getIntegerValueField(.scrollWheelEventMomentumPhase) == 0,
+                      "phase / momentumPhase = 0")
+        harness.check(event.flags.contains(.maskCommand),
+                      "flags 含 Command")
+        harness.check(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == 12,
+                      "pointDeltaAxis1 = points")
+        harness.check(SyntheticScroll.isMine(event),
+                      "自识别标记")
+    }
+
+    private static func testCommandScrollModeGate(_ harness: inout Harness) {
+        print("\n[缩放退路] 右键按住 + ⌘+滚轮模式")
+        let delegate = AppDelegate()
+        delegate.suppressOutputForTesting = true
+        delegate.suppressPersistenceForTesting = true
+        delegate.setZoomModeForTesting(.commandScroll)
+        let down = CGEvent(mouseEventSource: nil, mouseType: .rightMouseDown,
+                           mouseCursorPosition: .zero, mouseButton: .right)!
+        down.setIntegerValueField(.mouseEventButtonNumber, value: 1)
+        _ = delegate.handle(event: down)
+        guard let event = wheelEvent(lines: 1, continuous: 0) else {
+            harness.check(false, "能创建滚轮事件")
+            return
+        }
+        harness.check(delegate.handle(event: event) == nil &&
+                      delegate.lastCommandScrollForTesting?.flags.contains(.maskCommand) == true,
+                      "右键按住时产出 ⌘+滚轮并吞原事件",
+                      "\(String(describing: delegate.lastCommandScrollForTesting))")
     }
 
     private static func testBundleMetadata(_ harness: inout Harness) {

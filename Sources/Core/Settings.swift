@@ -1,4 +1,10 @@
 import Foundation
+
+enum ZoomMode: String, Codable, CaseIterable {
+    case pinch
+    case commandScroll
+}
+
 struct Settings: Codable, Equatable {
     var enabled = true
     var panSensitivity = ScrollSpeed.defaultValue
@@ -7,6 +13,39 @@ struct Settings: Codable, Equatable {
     var triggerKeyCode: Int64 = 0
     var triggerModifiers: UInt64 = 0
     var copyPasteEnabled = true
+    var zoomMode: ZoomMode = .pinch
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, panSensitivity, triggerKind, triggerButtonNumber,
+             triggerKeyCode, triggerModifiers, copyPasteEnabled, zoomMode
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        panSensitivity = try c.decodeIfPresent(Double.self, forKey: .panSensitivity)
+            ?? ScrollSpeed.defaultValue
+        triggerKind = try c.decodeIfPresent(TriggerKind.self, forKey: .triggerKind) ?? .mouse
+        triggerButtonNumber = try c.decodeIfPresent(Int64.self, forKey: .triggerButtonNumber) ?? 1
+        triggerKeyCode = try c.decodeIfPresent(Int64.self, forKey: .triggerKeyCode) ?? 0
+        triggerModifiers = try c.decodeIfPresent(UInt64.self, forKey: .triggerModifiers) ?? 0
+        copyPasteEnabled = try c.decodeIfPresent(Bool.self, forKey: .copyPasteEnabled) ?? true
+        zoomMode = try c.decodeIfPresent(ZoomMode.self, forKey: .zoomMode) ?? .pinch
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(enabled, forKey: .enabled)
+        try c.encode(panSensitivity, forKey: .panSensitivity)
+        try c.encode(triggerKind, forKey: .triggerKind)
+        try c.encode(triggerButtonNumber, forKey: .triggerButtonNumber)
+        try c.encode(triggerKeyCode, forKey: .triggerKeyCode)
+        try c.encode(triggerModifiers, forKey: .triggerModifiers)
+        try c.encode(copyPasteEnabled, forKey: .copyPasteEnabled)
+        try c.encode(zoomMode, forKey: .zoomMode)
+    }
 
     static let obsoleteKeys = [
         "speedMultiplier", "decay", "stopThreshold",

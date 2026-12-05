@@ -131,6 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private(set) var syntheticLeftClickCountForTesting = 0
     private(set) var zoomFrameCountForTesting = 0
     private(set) var lastZoomFrameForTesting: ZoomFrame?
+    private(set) var lastCommandScrollForTesting: CGEvent?
 
     struct PostedKeyForTesting: Equatable {
         let keyCode: Int64
@@ -167,6 +168,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func setCopyPasteEnabledForTesting(_ value: Bool) {
         setCopyPasteEnabled(value)
+    }
+
+    func setZoomModeForTesting(_ mode: ZoomMode) {
+        setZoomMode(mode)
     }
 
     func fireLeftLongPressForTesting() {
@@ -1251,11 +1256,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard enabled, zoomRightHeld else {
             return Unmanaged.passUnretained(event)
         }
-        let frames = zoomEngine.consume(wheelPoints: zoomWheelPoints(event),
-                                        at: CACurrentMediaTime())
-        postZoomFrames(frames)
-        startZoomTimerIfNeeded()
-        return nil
+        let points = zoomWheelPoints(event)
+        switch settings.zoomMode {
+        case .pinch:
+            let frames = zoomEngine.consume(wheelPoints: points,
+                                            at: CACurrentMediaTime())
+            postZoomFrames(frames)
+            startZoomTimerIfNeeded()
+            return nil
+        case .commandScroll:
+            guard let commandEvent = CommandScrollZoom.post(points: points) else {
+                return Unmanaged.passUnretained(event)
+            }
+            lastCommandScrollForTesting = commandEvent
+            if !suppressOutputForTesting {
+                commandEvent.post(tap: .cgSessionEventTap)
+                syntheticPostCount += 1
+            }
+            return nil
+        }
+    }
+
+    private func setZoomMode(_ mode: ZoomMode) {
+        settings.zoomMode = mode
+        stopZoom()
+        persistSettings()
+        updateMenu()
     }
 
     private func postZoomFrames(_ frames: [ZoomFrame]) {
