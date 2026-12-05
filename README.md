@@ -23,7 +23,7 @@ codesign -dv "Wheel Inertia.app"
 "Wheel Inertia.app/Contents/MacOS/WheelInertia" --pan-harness
 ```
 
-`--self-test` 只跑纯逻辑（平移状态机、两轴惯性、按键捕获、迁移、滚轮零处理），不创建窗口，不需要辅助功能权限。`--pan-harness` 用透明测试窗口里的 `NSScrollView`，把 `PanMachine` 产生的真实水平事件直接投进去，对「不在末端 / 已到 maxX」做对比；同样不需要辅助功能权限。
+`--self-test` 只跑纯逻辑（平移状态机、两轴惯性、按键捕获、迁移、滚轮零处理），不创建窗口，不需要辅助功能权限。`--pan-harness` 用透明测试窗口里的 `NSScrollView`，把 `PanMachine` 产生的真实水平事件直接投进去，对「不在末端 / 已到 maxX」做对比，并把光标 warp 到屏幕右缘构造 location 固定、raw delta 非零的拖动；同样不需要辅助功能权限。
 
 ## 首次授权
 
@@ -89,6 +89,7 @@ defaults write local.wheel-inertia panButtonNumber -int 3
 ## 2D 平移与方向
 
 - 按住平移按键 + 上下/左右拖动：水平与垂直各生成连续滚动事件。
+- 平移期间用 `kCGMouseEventDeltaX/Y` 的 raw delta 累计，不再只靠光标 `location` 差值；光标贴屏幕边缘、位置被钳住时仍能继续滚。
 - 方向读全局 `com.apple.swipescrolldirection`（1 = 自然；缺键按自然=1）：
   - 自然滚动：向上拖 = 触控板双指上推同方向，向右拖 = 内容跟着手走（视口向左滚）。
   - 关闭自然滚动：两轴自动反过来。
@@ -117,6 +118,8 @@ pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'; open "Wheel Inertia.ap
 ```
 
 输出 `NSScrollView` 的 `contentView.bounds.origin.x`：不在末端时右/左拖都移动；滚到 `maxX`（3700）后继续往右，`origin.x` 会越界（橡皮筋），往左则离开末端。每个用例使用独立的透明窗口，不读辅助功能权限。
+
+还会把光标 warp 到屏幕右缘，构造 `location=1919, raw delta=8` 的连续拖动：旧的纯位置差路径 0 动作，raw 路径 6 帧累计 48，`NSScrollView` 首帧 1000→1008；用来防止「边缘位置不动 → dx=0」回归。
 
 ## 物理模型（只作用于平移）
 

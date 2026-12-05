@@ -357,6 +357,9 @@ struct PanMachine {
 
     private var startPoint = CGPoint.zero
     private var lastPoint = CGPoint.zero
+    /// 用 raw delta 累计出的虚拟位置；不依赖光标在屏幕边缘是否还能移动。
+    private var travelPoint = CGPoint.zero
+    private var usingRawDelta = false
     private var startTime: TimeInterval = 0
     private var samples: [(time: TimeInterval, x: Double, y: Double)] = []
 
@@ -376,36 +379,45 @@ struct PanMachine {
         hasBegunVertical = false
         startPoint = point
         lastPoint = point
+        travelPoint = point
+        usingRawDelta = false
         startTime = timestamp
         samples = [(timestamp, Double(point.x), Double(point.y))]
         return .engaged
     }
 
-    mutating func mouseMoved(to point: CGPoint, timestamp: TimeInterval) -> [Action] {
+    /// rawDelta 来自 kCGMouseEventDeltaX/Y：光标贴屏幕边缘时位置不再变化，
+    /// 但硬件相对位移仍然存在，必须用它累计，不能再用 point 的差值。
+    mutating func mouseMoved(to point: CGPoint,
+                             rawDelta: CGSize? = nil,
+                             timestamp: TimeInterval) -> [Action] {
         guard isActive, config.enabled else { return [] }
-        maxMovement = max(maxMovement, distance(from: startPoint, to: point))
-        appendSample(timestamp, point)
+        let next = advance(to: point, rawDelta: rawDelta)
+        maxMovement = max(maxMovement, distance(from: startPoint, to: next))
+        appendSample(timestamp, next)
 
         if !hasBegunAny {
             guard maxMovement >= config.clickDistanceThreshold else { return [] }
-            return beginActions(to: point)
+            return beginActions(to: next)
         }
 
-        let move = delta(from: lastPoint, to: point)
-        lastPoint = point
+        let move = delta(from: lastPoint, to: next)
+        lastPoint = next
         return changedActions(for: move)
     }
 
     mutating func mouseUp(button: Int64,
                           at point: CGPoint,
+                          rawDelta: CGSize? = nil,
                           timestamp: TimeInterval) -> UpResult {
         guard isActive, config.enabled, button == config.buttonNumber else {
             return .ignored
         }
 
         let duration = timestamp - startTime
-        maxMovement = max(maxMovement, distance(from: startPoint, to: point))
-        appendSample(timestamp, point)
+        let next = advance(to: point, rawDelta: rawDelta)
+        maxMovement = max(maxMovement, distance(from: startPoint, to: next))
+        appendSample(timestamp, next)
 
         let isShortClick = maxMovement < config.clickDistanceThreshold &&
             duration < config.clickDurationThreshold
@@ -415,13 +427,13 @@ struct PanMachine {
 
         if !isShortClick {
             if hasBegunAny {
-                let move = delta(from: lastPoint, to: point)
-                lastPoint = point
+                let move = delta(from: lastPoint, to: next)
+                lastPoint = next
                 actions += changedActions(for: move)
                 releaseVelocity = sampledVelocity()
                 actions += endedActions()
-            } else if distance(from: startPoint, to: point) >= config.clickDistanceThreshold {
-                actions += beginActions(to: point)
+            } else if distance(from: startPoint, to: next) >= config.clickDistanceThreshold {
+                actions += beginActions(to: next)
                 releaseVelocity = sampledVelocity()
                 actions += endedActions()
             } else {
@@ -446,6 +458,23 @@ struct PanMachine {
         let actions = endedActions()
         reset()
         return actions
+    }
+
+    /// 选择本帧使用的「位置」：有 raw delta 就累计 raw；没有就退回 point。
+    /// 一旦本手势进入 raw 模式，后续没有 raw 字段的 up/move 不能再拿被钳的
+    /// point 把虚拟位置拉回边缘。
+    private mutating func advance(to point: CGPoint, rawDelta: CGSize?) -> CGPoint {
+        if let rawDelta {
+            usingRawDelta = true
+            travelPoint.x += rawDelta.width
+            travelPoint.y += rawDelta.height
+            return travelPoint
+        }
+        if usingRawDelta {
+            return travelPoint
+        }
+        travelPoint = point
+        return point
     }
 
     private func distance(from a: CGPoint, to b: CGPoint) -> Double {
@@ -537,6 +566,7 @@ struct PanMachine {
         maxMovement = 0
         hasBegunHorizontal = false
         hasBegunVertical = false
+        usingRawDelta = false
         samples.removeAll(keepingCapacity: true)
     }
 }
@@ -742,6 +772,93 @@ enum PanHarness {
         )
     }
 
+    private struct EdgeResult {
+        let screenEdge: CGPoint
+        let cursor: CGPoint
+        let eventLocation: CGPoint
+        let rawX: Int64
+        let rawY: Int64
+        let noRawActions: Int
+        let noRawEndX: CGFloat
+        let rawActions: Int
+        let rawEndX: CGFloat
+        let rawDeltas: [Double]
+    }
+
+    private static func deliverFirst(_ actions: [PanMachine.Action],
+                                     startX: CGFloat) -> CGFloat {
+        guard let action = actions.first,
+              case let .scroll(axis, delta, phase) = action,
+              axis == .horizontal,
+              let cg = SyntheticScroll.gestureEvent(axis: axis,
+                                                     deltaPoints: Int(delta.rounded()),
+                                                     phase: phase),
+              let event = NSEvent(cgEvent: cg) else { return startX }
+        let (window, scroll) = makeScrollView()
+        defer { window.orderOut(nil) }
+        scroll.contentView.scroll(to: NSPoint(x: startX, y: 0))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        let before = scroll.contentView.bounds.origin.x
+        scroll.scrollWheel(with: event)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        let after = scroll.contentView.bounds.origin.x
+        return after == before ? before : after
+    }
+
+    private static func runEdgeCase() -> EdgeResult? {
+        let original = CGEvent(source: nil)?.location ?? .zero
+        defer { CGWarpMouseCursorPosition(original) }
+
+        let bounds = CGDisplayBounds(CGMainDisplayID())
+        let edge = CGPoint(x: bounds.maxX - 1, y: bounds.midY)
+        CGWarpMouseCursorPosition(edge)
+        Thread.sleep(forTimeInterval: 0.05)
+        let cursor = CGEvent(source: nil)?.location ?? .zero
+
+        guard let rawEvent = CGEvent(mouseEventSource: nil,
+                                     mouseType: .otherMouseDragged,
+                                     mouseCursorPosition: cursor,
+                                     mouseButton: .center) else { return nil }
+        rawEvent.setIntegerValueField(.mouseEventDeltaX, value: 8)
+        rawEvent.setIntegerValueField(.mouseEventDeltaY, value: 0)
+        let eventLocation = rawEvent.location
+        let rawX = rawEvent.getIntegerValueField(.mouseEventDeltaX)
+        let rawY = rawEvent.getIntegerValueField(.mouseEventDeltaY)
+
+        func run(_ useRaw: Bool) -> ([PanMachine.Action], CGFloat) {
+            var machine = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                        invert: false,
+                                                        naturalScrolling: false))
+            _ = machine.mouseDown(button: 3, at: cursor, timestamp: 1000)
+            var actions: [PanMachine.Action] = []
+            for i in 1...6 {
+                let timestamp = 1000 + Double(i) * 0.02
+                let step = useRaw
+                    ? machine.mouseMoved(to: cursor,
+                                         rawDelta: CGSize(width: 8, height: 0),
+                                         timestamp: timestamp)
+                    : machine.mouseMoved(to: cursor, timestamp: timestamp)
+                actions += step
+            }
+            return (actions, deliverFirst(actions, startX: 1000))
+        }
+
+        let (noRawActions, noRawEndX) = run(false)
+        let (rawActions, rawEndX) = run(true)
+        let rawDeltas = rawActions.compactMap { action -> Double? in
+            if case .scroll(.horizontal, let delta, _) = action { return delta }
+            return nil
+        }
+        return EdgeResult(screenEdge: edge, cursor: cursor,
+                          eventLocation: eventLocation,
+                          rawX: rawX, rawY: rawY,
+                          noRawActions: noRawActions.count,
+                          noRawEndX: noRawEndX,
+                          rawActions: rawActions.count,
+                          rawEndX: rawEndX,
+                          rawDeltas: rawDeltas)
+    }
+
     static func runCLI() -> Bool {
         let application = NSApplication.shared
         application.setActivationPolicy(.accessory)
@@ -813,6 +930,52 @@ enum PanHarness {
             print("\(ok ? "✅" : "❌") \(name) — \(detail)")
             if !ok { failed += 1 }
         }
+
+        guard let edge = runEdgeCase() else {
+            print("❌ 光标贴右缘用例无法运行")
+            return false
+        }
+        let edgeDeltas = edge.rawDeltas
+        let running = edgeDeltas.reduce(into: [Double]()) { acc, value in
+            acc.append((acc.last ?? 0) + value)
+        }
+        let monotonic = zip(running, running.dropFirst()).allSatisfy { $0 + 0.0001 < $1 }
+        let cumulative = edgeDeltas.reduce(0, +)
+        print(String(format: "\nedge: screen=(%.1f,%.1f) cursor=(%.1f,%.1f) eventLocation=(%.1f,%.1f) raw=(%lld,%lld)",
+                     edge.screenEdge.x, edge.screenEdge.y,
+                     edge.cursor.x, edge.cursor.y,
+                     edge.eventLocation.x, edge.eventLocation.y,
+                     edge.rawX, edge.rawY))
+        print(String(format: "      noRaw: actions=%d endX=%.1f；raw: actions=%d endX=%.1f cumulative=%.1f deltas=%@",
+                     edge.noRawActions, edge.noRawEndX,
+                     edge.rawActions, edge.rawEndX, cumulative,
+                     edgeDeltas.map { String(format: "%.1f", $0) }.joined(separator: ",") as NSString))
+
+        let edgeChecks: [(String, Bool, String)] = [
+            ("光标确实在屏幕右缘", abs(edge.cursor.x - edge.screenEdge.x) <= 1 &&
+             abs(edge.cursor.y - edge.screenEdge.y) <= 1,
+             String(format: "cursor=(%.1f,%.1f) edge=(%.1f,%.1f)",
+                    edge.cursor.x, edge.cursor.y,
+                    edge.screenEdge.x, edge.screenEdge.y)),
+            ("边缘事件 location 不再变化", abs(edge.eventLocation.x - edge.cursor.x) <= 1 &&
+             abs(edge.eventLocation.y - edge.cursor.y) <= 1,
+             String(format: "event=(%.1f,%.1f) cursor=(%.1f,%.1f)",
+                    edge.eventLocation.x, edge.eventLocation.y,
+                    edge.cursor.x, edge.cursor.y)),
+            ("边缘事件 raw delta 仍非零", edge.rawX == 8 && edge.rawY == 0,
+             "raw=(\(edge.rawX),\(edge.rawY))"),
+            ("旧位置差路径在边缘归零", edge.noRawActions == 0 && edge.noRawEndX == 1000,
+             "actions=\(edge.noRawActions) endX=\(edge.noRawEndX)"),
+            ("raw 路径在边缘持续产生滚动", edge.rawActions == 6 &&
+             edgeDeltas.allSatisfy { abs($0 - 8) < 0.0001 } &&
+             cumulative > 0 && monotonic && edge.rawEndX > edge.noRawEndX,
+             "actions=\(edge.rawActions) cumulative=\(cumulative) endX=\(edge.rawEndX) monotonic=\(monotonic)"),
+        ]
+        for (name, ok, detail) in edgeChecks {
+            print("\(ok ? "✅" : "❌") \(name) — \(detail)")
+            if !ok { failed += 1 }
+        }
+
         print("")
         if failed == 0 {
             print("pan harness 通过")
@@ -1434,6 +1597,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// CGEvent 时间戳正常是「开机后的纳秒」；0/异常值时退回 CACurrentMediaTime，
     /// 避免第一帧 dt 巨大导致惯性瞬间停住。
+    private func rawDelta(_ event: CGEvent) -> CGSize {
+        CGSize(width: CGFloat(event.getIntegerValueField(.mouseEventDeltaX)),
+               height: CGFloat(event.getIntegerValueField(.mouseEventDeltaY)))
+    }
+
     private func eventTime(_ event: CGEvent) -> TimeInterval {
         let stamp = Double(event.timestamp) / 1_000_000_000.0
         let now = CACurrentMediaTime()
@@ -1478,6 +1646,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let button = event.getIntegerValueField(.mouseEventButtonNumber)
         let point = event.location
+        let raw = rawDelta(event)
         let timestamp = eventTime(event)
         let isDown = isMouseDownType(event.type)
         let isUp = isMouseUpType(event.type)
@@ -1488,10 +1657,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 (isDragged && (button == panMachine.config.buttonNumber ||
                                panMachine.isActive || buttonCapture.isCapturing))
             if relevant {
-                DebugPan.log(String(format: "mouse type=%d %@ button=%lld point=(%.1f,%.1f) active=%@ capture=%@",
+                DebugPan.log(String(format: "mouse type=%d %@ button=%lld point=(%.1f,%.1f) raw=(%.1f,%.1f) active=%@ capture=%@",
                                     event.type.rawValue,
                                     isDown ? "down" : (isUp ? "up" : "drag"),
                                     button, point.x, point.y,
+                                    raw.width, raw.height,
                                     panMachine.isActive ? "yes" : "no",
                                     buttonCapture.isCapturing ? "yes" : "no"))
             }
@@ -1557,6 +1727,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             let result = panMachine.mouseUp(button: button,
                                             at: point,
+                                            rawDelta: raw,
                                             timestamp: timestamp)
             if DebugPan.enabled {
                 switch result {
@@ -1610,12 +1781,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             if DebugPan.enabled {
                 let previous = debugLastPoint ?? point
-                DebugPan.log(String(format: "drag dx=%.1f dy=%.1f point=(%.1f,%.1f)",
+                DebugPan.log(String(format: "drag dx=%.1f dy=%.1f point=(%.1f,%.1f) raw=(%.1f,%.1f)",
                                     point.x - previous.x, point.y - previous.y,
-                                    point.x, point.y))
+                                    point.x, point.y, raw.width, raw.height))
                 debugLastPoint = point
             }
-            let actions = panMachine.mouseMoved(to: point, timestamp: timestamp)
+            let actions = panMachine.mouseMoved(to: point,
+                                                rawDelta: raw,
+                                                timestamp: timestamp)
             postPanActions(actions)
             return nil
 
@@ -1623,12 +1796,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard panMachine.isActive else { return Unmanaged.passUnretained(event) }
             if DebugPan.enabled {
                 let previous = debugLastPoint ?? point
-                DebugPan.log(String(format: "move dx=%.1f dy=%.1f point=(%.1f,%.1f)",
+                DebugPan.log(String(format: "move dx=%.1f dy=%.1f point=(%.1f,%.1f) raw=(%.1f,%.1f)",
                                     point.x - previous.x, point.y - previous.y,
-                                    point.x, point.y))
+                                    point.x, point.y, raw.width, raw.height))
                 debugLastPoint = point
             }
-            let actions = panMachine.mouseMoved(to: point, timestamp: timestamp)
+            let actions = panMachine.mouseMoved(to: point,
+                                                rawDelta: raw,
+                                                timestamp: timestamp)
             postPanActions(actions)
             return Unmanaged.passUnretained(event)
 
