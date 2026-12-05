@@ -19,13 +19,10 @@
 ### Homebrew
 
 ```bash
-brew tap Axingat/glide
-brew trust axingat/glide          # 新版 Homebrew 要求显式信任第三方 tap
-brew install --cask glide
-xattr -dr com.apple.quarantine /Applications/Glide.app   # 未公证，必做一次
+brew tap Axingat/glide && brew trust axingat/glide && brew install --cask glide && xattr -dr com.apple.quarantine /Applications/Glide.app
 ```
 
-Tap 仓库：https://github.com/Axingat/homebrew-glide
+装完在「系统设置 › 隐私与安全性 › 辅助功能」勾选 Glide 即可。Tap 仓库：https://github.com/Axingat/homebrew-glide
 
 - 分发为 **arm64-only、macOS 13+**；Intel 机器不能运行。
 - 未公证：Homebrew 7 已移除 `--no-quarantine`，装完要清一次 quarantine（或首次用「仍要打开」）。
