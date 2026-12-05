@@ -9,6 +9,7 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import QuartzCore
+import IOKit.hid
 
 // MARK: - 物理模型（无 GUI、无权限，可直接自检）
 
@@ -402,7 +403,7 @@ struct PanConfig {
     static let defaultAxisLock = AxisLockMode.target
 
     init(enabled: Bool = true,
-         buttonNumber: Int64 = PanButtonMigration.defaultButton,
+         buttonNumber: Int64 = 3,   // PanMachine 自测默认；App 总是显式传触发键
          sensitivity: Double = Self.defaultSensitivity,
          invert: Bool = PanConfig.defaultInvert,
          naturalScrolling: Bool = PanConfig.defaultNaturalScrolling,
@@ -458,16 +459,103 @@ struct PanVelocity: Equatable {
 
 /// 平移按键配置的迁移与范围校验。
 enum PanButtonMigration {
-    static let defaultButton: Int64 = 3
+    static let defaultButton: Int64 = 4       // HID: 4 = 后退键
     static let validRange: ClosedRange<Int64> = 0...31
 
-    /// 新键存在就用；没有就默认后退键（旧 backButtonNumber 已清理）。
+    /// 旧编号：0左/1右/2中/3后退/4前进；迁移到 HID 编号 1..5。
+    static let legacyToHID: [Int64: Int64] = [0: 1, 1: 2, 2: 3, 3: 4, 4: 5]
+
     static func resolve(storedPan: Int64?) -> Int64 {
         clamp(storedPan ?? defaultButton)
     }
 
+    static func migrateLegacy(_ button: Int64) -> Int64 {
+        legacyToHID[button] ?? button
+    }
+
+    static func resolved(storedTrigger: Int64?, legacy: Int64?) -> Int64 {
+        if let storedTrigger { return clamp(storedTrigger) }
+        if let legacy { return clamp(migrateLegacy(legacy)) }
+        return defaultButton
+    }
+
     static func clamp(_ button: Int64) -> Int64 {
         min(max(button, validRange.lowerBound), validRange.upperBound)
+    }
+}
+
+/// 鼠标按键命名与菜单列表（纯逻辑，自检可注入 buttonCount）。
+enum MouseButtonCatalog {
+    static let namedCount = 5
+    static let fallbackCount = 5
+
+    static func menuButtonNumbers(buttonCount: Int?) -> [Int] {
+        guard let buttonCount, buttonCount > 0 else {
+            return Array(1...fallbackCount)
+        }
+        return Array(1...min(buttonCount, namedCount))
+    }
+
+    static func name(for button: Int64) -> String {
+        switch button {
+        case 1: return "左键"
+        case 2: return "右键"
+        case 3: return "中键"
+        case 4: return "后退键"
+        case 5: return "前进键"
+        default: return "自定义"
+        }
+    }
+
+    static func rootTitle(for button: Int64) -> String {
+        "触发键：\(name(for: button))"
+    }
+}
+
+/// IOHIDManager 读取当前鼠标 Button 页 usage max；失败返回 nil，由菜单回退。
+enum MouseButtonEnumerator {
+    static func currentButtonCount() -> Int? {
+        let manager = IOHIDManagerCreate(kCFAllocatorDefault,
+                                         IOOptionBits(kIOHIDOptionsTypeNone))
+        let matching: [String: Int] = [
+            kIOHIDDeviceUsagePageKey: 0x01, // Generic Desktop
+            kIOHIDDeviceUsageKey: 0x02,     // Mouse
+        ]
+        IOHIDManagerSetDeviceMatching(manager, matching as CFDictionary)
+        IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+        defer {
+            IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+        }
+
+        guard let devices = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> else {
+            return nil
+        }
+        var best: Int?
+        for device in devices {
+            guard let elements = IOHIDDeviceCopyMatchingElements(device, nil, 0) else {
+                continue
+            }
+            var maxButton: UInt32 = 0
+            for case let element as IOHIDElement in elements as NSArray
+                where IOHIDElementGetUsagePage(element) == 0x09 {
+                let propertyMin = (IOHIDElementGetProperty(element,
+                                                           kIOHIDElementUsageMinKey as CFString)
+                                   as? NSNumber)?.uint32Value
+                let propertyMax = (IOHIDElementGetProperty(element,
+                                                           kIOHIDElementUsageMaxKey as CFString)
+                                   as? NSNumber)?.uint32Value
+                let usage = IOHIDElementGetUsage(element)
+                let minUsage = propertyMin ?? usage
+                let maxUsage = propertyMax ?? usage
+                if maxUsage >= minUsage {
+                    maxButton = max(maxButton, maxUsage)
+                }
+            }
+            if maxButton > 0 {
+                best = max(best ?? 0, Int(maxButton))
+            }
+        }
+        return best
     }
 }
 
@@ -1980,8 +2068,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private enum Key {
         static let enabled = "enabled"
         static let panSensitivity = "panSensitivity"
-        static let panInvert = "panDirectionInvert"
         static let panButton = "panButtonNumber"
+        static let triggerButton = "triggerButtonNumber"
     }
 
     private struct AxisRuntime {
@@ -1993,11 +2081,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private enum MenuLayout {
-        static let topLevelMain = ["启用平移", "滚动速度", "平移设置"]
-        static let panSettings = ["平移按键", "方向反转"]
+        static let speedTitle = "滚动速度"
 
-        static func toggleTitle(enabled: Bool, button: Int64) -> String {
-            "\(enabled ? "●" : "○") 启用平移 \(enabled ? "✓" : "✗") 按键\(button)"
+        static func toggleTitle(enabled: Bool) -> String {
+            "\(enabled ? "●" : "○") 启用"
         }
     }
 
@@ -2008,7 +2095,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var enabled = true
     private var panSensitivity = ScrollSpeed.defaultValue
-    private var panInvert = PanConfig.defaultInvert
     private var panButtonNumber: Int64 = PanButtonMigration.defaultButton
 
     private var trusted = false
@@ -2046,7 +2132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var authItem: NSMenuItem!
     private var panButtonRootItem: NSMenuItem!
     private var panButtonMenu: NSMenu!
-    private var panInvertItem: NSMenuItem!
+    var mouseButtonCountProvider: (() -> Int?)?
 
     private var trustActivationObserver: NSObjectProtocol?
     var trustProbeOverride: (() -> Bool)?
@@ -2065,7 +2151,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         defaults.register(defaults: [
             Key.enabled: true,
             Key.panSensitivity: ScrollSpeed.defaultValue,
-            Key.panInvert: PanConfig.defaultInvert,
         ])
         loadSettings()
         if !currentTrusted() {
@@ -2078,7 +2163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         installTrustObserver()
         if DebugPan.enabled {
             let pan = panMachine.config
-            DebugPan.log("config enabled=\(enabled) button=\(panButtonNumber) speed=\(panSensitivity) invert=\(panInvert) natural=\(pan.naturalScrolling) axisLock=\(pan.axisLock.rawValue) clickThreshold=\(pan.clickDistanceThreshold) tap=\(tap != nil) ax=\(AXIsProcessTrusted())")
+            DebugPan.log("config enabled=\(enabled) button=\(panButtonNumber) speed=\(panSensitivity) natural=\(pan.naturalScrolling) axisLock=\(pan.axisLock.rawValue) clickThreshold=\(pan.clickDistanceThreshold) tap=\(tap != nil) ax=\(AXIsProcessTrusted())")
         }
     }
 
@@ -2106,8 +2191,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         verticalAxis.engine.config = config
         horizontalAxis.engine.config = config
 
-        let storedPan = (defaults.object(forKey: Key.panButton) as? NSNumber)?.int64Value
-        panButtonNumber = PanButtonMigration.resolve(storedPan: storedPan)
+        let storedTrigger = (defaults.object(forKey: Key.triggerButton) as? NSNumber)?.int64Value
+        let legacyButton = (defaults.object(forKey: Key.panButton) as? NSNumber)?.int64Value
+        panButtonNumber = PanButtonMigration.resolved(storedTrigger: storedTrigger,
+                                                      legacy: legacyButton)
+        if storedTrigger == nil, legacyButton != nil {
+            defaults.set(Int(panButtonNumber), forKey: Key.triggerButton)
+        }
 
         let storedSpeed = (defaults.object(forKey: Key.panSensitivity) as? NSNumber)?.doubleValue
             ?? ScrollSpeed.defaultValue
@@ -2116,13 +2206,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             defaults.set(panSensitivity, forKey: Key.panSensitivity)
         }
 
-        panInvert = defaults.bool(forKey: Key.panInvert)
-
         panMachine.config = PanConfig(
             enabled: enabled,
             buttonNumber: panButtonNumber,
             sensitivity: panSensitivity,
-            invert: panInvert,
+            invert: false,
             naturalScrolling: SystemSettings.isNaturalScrolling(),
             axisLock: .target
         ).sanitized()
@@ -2131,8 +2219,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func persistSettings() {
         defaults.set(enabled, forKey: Key.enabled)
         defaults.set(panSensitivity, forKey: Key.panSensitivity)
-        defaults.set(panInvert, forKey: Key.panInvert)
-        defaults.set(Int(panButtonNumber), forKey: Key.panButton)
+        defaults.set(Int(panButtonNumber), forKey: Key.triggerButton)
     }
 
     private func applyConfig() {
@@ -2143,7 +2230,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             enabled: enabled,
             buttonNumber: panButtonNumber,
             sensitivity: panSensitivity,
-            invert: panInvert,
+            invert: false,
             naturalScrolling: SystemSettings.isNaturalScrolling(),
             axisLock: .target
         ).sanitized()
@@ -2279,8 +2366,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func populateMenu(_ target: NSMenu) {
-        toggleMenuItem = NSMenuItem(title: MenuLayout.toggleTitle(enabled: enabled,
-                                                                  button: panButtonNumber),
+        toggleMenuItem = NSMenuItem(title: MenuLayout.toggleTitle(enabled: enabled),
                                     action: #selector(toggleEnabled),
                                     keyEquivalent: "")
         toggleMenuItem.target = self
@@ -2292,10 +2378,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         authItem.target = self
         target.addItem(authItem)
 
-        let speedRoot = NSMenuItem(title: MenuLayout.topLevelMain[1],
+        let speedRoot = NSMenuItem(title: MenuLayout.speedTitle,
                                     action: nil,
                                     keyEquivalent: "")
-        speedMenu = NSMenu(title: MenuLayout.topLevelMain[1])
+        speedMenu = NSMenu(title: MenuLayout.speedTitle)
         for value in ScrollSpeed.choices {
             speedMenu.addItem(choice(title: String(format: "%.1f×", value),
                                      action: #selector(pickPanSensitivity(_:)),
@@ -2304,27 +2390,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         speedRoot.submenu = speedMenu
         target.addItem(speedRoot)
 
-        let panRoot = NSMenuItem(title: MenuLayout.topLevelMain[2],
-                                  action: nil,
-                                  keyEquivalent: "")
-        let panMenu = NSMenu(title: MenuLayout.topLevelMain[2])
-
-        panButtonRootItem = NSMenuItem(title: panButtonTitle(),
+        panButtonRootItem = NSMenuItem(title: MouseButtonCatalog.rootTitle(for: panButtonNumber),
                                         action: nil,
                                         keyEquivalent: "")
-        panButtonMenu = NSMenu(title: "平移按键")
+        panButtonMenu = NSMenu(title: "触发键")
         panButtonRootItem.submenu = panButtonMenu
-        panMenu.addItem(panButtonRootItem)
+        target.addItem(panButtonRootItem)
         rebuildPanButtonMenu()
-
-        panInvertItem = NSMenuItem(title: MenuLayout.panSettings[1],
-                                    action: #selector(togglePanInvert),
-                                    keyEquivalent: "")
-        panInvertItem.target = self
-        panMenu.addItem(panInvertItem)
-
-        panRoot.submenu = panMenu
-        target.addItem(panRoot)
 
         target.addItem(.separator())
         let restore = NSMenuItem(title: "恢复默认",
@@ -2360,13 +2432,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func updateMenu() {
         guard toggleMenuItem != nil else { return }
         menuRefreshCountForSelfTest += 1
-        toggleMenuItem.title = MenuLayout.toggleTitle(enabled: enabled,
-                                                       button: panButtonNumber)
+        toggleMenuItem.title = MenuLayout.toggleTitle(enabled: enabled)
         authItem?.isHidden = trusted
-        panButtonRootItem?.title = panButtonTitle()
+        panButtonRootItem?.title = MouseButtonCatalog.rootTitle(for: panButtonNumber)
         mark(speedMenu, value: panSensitivity)
         rebuildPanButtonMenu()
-        panInvertItem.state = panInvert ? .on : .off
 
         let tooltip: String
         if !trusted {
@@ -2395,34 +2465,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateMenu()
     }
 
-    private func panButtonTitle() -> String {
-        if panButtonNumber == 2 || panButtonNumber == 3 { return "平移按键" }
-        return "平移按键：其他键 \(panButtonNumber)"
-    }
-
     private func rebuildPanButtonMenu() {
         guard panButtonMenu != nil else { return }
         panButtonMenu.removeAllItems()
 
-        let back = intChoice(title: "后退键(3)",
-                             action: #selector(pickPanButton(_:)),
-                             value: 3)
-        back.state = panButtonNumber == 3 ? .on : .off
-        panButtonMenu.addItem(back)
+        let count = mouseButtonCountProvider?() ?? MouseButtonEnumerator.currentButtonCount()
+        let numbers = MouseButtonCatalog.menuButtonNumbers(buttonCount: count)
+        for number in numbers {
+            let item = intChoice(title: MouseButtonCatalog.name(for: Int64(number)),
+                                 action: #selector(pickPanButton(_:)),
+                                 value: Int64(number))
+            item.state = panButtonNumber == Int64(number) ? .on : .off
+            panButtonMenu.addItem(item)
+        }
 
-        let middle = intChoice(title: "中键(2)",
-                               action: #selector(pickPanButton(_:)),
-                               value: 2)
-        middle.state = panButtonNumber == 2 ? .on : .off
-        panButtonMenu.addItem(middle)
-
-        let learn = NSMenuItem(title: buttonCapture.isCapturing ? "等待按键…" : "学习其他键…",
-                               action: #selector(learnPanButton),
-                               keyEquivalent: "")
-        learn.target = self
-        learn.state = (panButtonNumber != 2 && panButtonNumber != 3) ? .on : .off
-        learn.isEnabled = trusted && tap != nil
-        panButtonMenu.addItem(learn)
+        let custom = NSMenuItem(title: buttonCapture.isCapturing ? "等待按键…" : "自定义…",
+                                action: #selector(learnPanButton),
+                                keyEquivalent: "")
+        custom.target = self
+        custom.state = !(1...5).contains(panButtonNumber) ? .on : .off
+        custom.isEnabled = trusted && tap != nil
+        panButtonMenu.addItem(custom)
     }
 
     // MARK: 菜单动作
@@ -2465,18 +2528,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateMenu()
     }
 
-    @objc private func togglePanInvert() {
-        panInvert.toggle()
-        applyConfig()
-        persistSettings()
-        updateMenu()
-    }
-
     @objc private func restoreDefaults() {
         cancelPan()
         enabled = true
         panSensitivity = ScrollSpeed.defaultValue
-        panInvert = PanConfig.defaultInvert
         panButtonNumber = PanButtonMigration.defaultButton
         applyConfig()
         persistSettings()
@@ -3478,11 +3533,17 @@ enum SelfTest {
     }
 
     private static func testPanButtonMigration(_ harness: inout Harness) {
-        print("\n[迁移] 平移按键")
-        harness.check(PanButtonMigration.resolve(storedPan: nil) == 3,
-                      "无键 → 默认后退键 3")
-        harness.check(PanButtonMigration.resolve(storedPan: 2) == 2,
-                      "已有键 → 沿用")
+        print("\n[迁移] 触发键")
+        harness.check(PanButtonMigration.defaultButton == 4 &&
+                      PanButtonMigration.resolve(storedPan: nil) == 4,
+                      "无键 → HID 默认后退键 4")
+        harness.check(PanButtonMigration.migrateLegacy(3) == 4 &&
+                      PanButtonMigration.migrateLegacy(0) == 1 &&
+                      PanButtonMigration.migrateLegacy(4) == 5 &&
+                      PanButtonMigration.migrateLegacy(8) == 8 &&
+                      PanButtonMigration.resolved(storedTrigger: nil, legacy: 3) == 4 &&
+                      PanButtonMigration.resolved(storedTrigger: 2, legacy: 3) == 2,
+                      "旧编号迁移：旧3→后退(4)，新值优先，0/4→左/前进")
         harness.check(PanButtonMigration.resolve(storedPan: 40) == 31,
                       "超出 0–31 → clamp 到 31")
     }
@@ -4561,22 +4622,25 @@ enum SelfTest {
     }
 
     private static func testMenuAndStorage(_ harness: inout Harness) {
-        print("\n[菜单/存储] 授权项 / 顶层顺序 / 子菜单≤3 / 默认值 / 遗留键")
+        print("\n[菜单/存储] 授权项 / 顶层顺序 / 触发键 / 按钮枚举 / 遗留键")
 
         let delegate = AppDelegate()
         delegate.trustProbeOverride = { false }
+        delegate.mouseButtonCountProvider = { 5 }
         let menu = delegate.menuTreeForSelfTest()
         let visible = menu.items.filter { !$0.isSeparatorItem && !$0.isHidden }
         let titles = visible.map { $0.title }
         harness.check(titles.count == 6 &&
-                      titles[0].hasPrefix("● 启用平移 ✓ 按键3") &&
+                      titles[0] == "● 启用" &&
                       titles[1] == "辅助功能授权（未授权，点此请求…）" &&
                       titles[2] == "滚动速度" &&
-                      titles[3] == "平移设置" &&
+                      titles[3] == "触发键：后退键" &&
                       titles[4] == "恢复默认" &&
                       titles[5] == "退出 Wheel Inertia",
-                      "顶层顺序与未授权菜单一致",
+                      "顶层顺序与 ASCII 一致",
                       titles.joined(separator: " / "))
+        harness.check(!titles.contains("平移设置") && !titles.contains("方向反转"),
+                      "无平移设置层 / 方向反转")
         harness.check(visible.prefix(4).allSatisfy { $0.isEnabled },
                       "顶层无禁用表头")
 
@@ -4587,39 +4651,42 @@ enum SelfTest {
                       "滚动速度 1.0×/0.7×/1.5×，默认 1.0× 选中",
                       speedTitles.joined(separator: ","))
 
-        let pan = visible[3].submenu
-        let panTitles = pan?.items.map { $0.title } ?? []
-        harness.check(panTitles == ["平移按键", "方向反转"] &&
-                      pan?.items.last?.state == .off,
-                      "平移设置两项，默认反转关",
-                      panTitles.joined(separator: " / "))
-
-        let buttons = pan?.items.first?.submenu
+        let trigger = visible[3]
+        let buttons = trigger.submenu
         let buttonTitles = buttons?.items.map { $0.title } ?? []
-        harness.check(buttonTitles == ["后退键(3)", "中键(2)", "学习其他键…"] &&
-                      buttons?.items.first?.state == .on,
-                      "平移按键 3 项，默认后退键(3) 选中",
+        harness.check(buttonTitles == ["左键", "右键", "中键", "后退键", "前进键", "自定义…"] &&
+                      buttonTitles.allSatisfy { !$0.contains(where: { $0.isNumber }) } &&
+                      buttons?.items[3].state == .on,
+                      "按键 count=5 → 5 个真实键 + 自定义，默认后退键 ●",
                       buttonTitles.joined(separator: " / "))
-        harness.check(panTitles.allSatisfy { !$0.contains("轴锁定") } &&
-                      delegate.axisLockForSelfTest == .target,
-                      "无轴锁定菜单，内部策略恒按目标")
+        harness.check(buttonTitles.count == 6,
+                      "按钮枚举 5 → 子菜单 5+1")
+        for (count, expected) in [(3, 4), (5, 6), (8, 6)] {
+            let actual = MouseButtonCatalog.menuButtonNumbers(buttonCount: count).count + 1
+            harness.check(actual == expected,
+                          "按钮枚举 \(count) → 子菜单 \(expected)",
+                          "\(actual)")
+        }
+        harness.check(MouseButtonCatalog.menuButtonNumbers(buttonCount: nil).count == 5,
+                      "枚举失败回退 5 个默认键")
+
+        harness.check(MouseButtonCatalog.rootTitle(for: 4) == "触发键：后退键" &&
+                      MouseButtonCatalog.rootTitle(for: 8) == "触发键：自定义" &&
+                      !MouseButtonCatalog.rootTitle(for: 8).contains("8") &&
+                      MouseButtonCatalog.rootTitle(for: 3) == "触发键：中键" &&
+                      PanButtonMigration.migrateLegacy(3) == 4,
+                      "标题：4→后退键、8→自定义（无数字）、旧3迁移后退")
 
         delegate.setPanButtonForSelfTest(8)
-        let customTitle = pan?.items.first?.title ?? ""
-        let customButtons = pan?.items.first?.submenu?.items ?? []
-        harness.check(customTitle == "平移按键：其他键 8" &&
-                      customButtons.last?.state == .on &&
-                      customButtons.first?.state == .off,
-                      "学习其他键后父项显示其他键 8，学习项选中",
-                      customTitle)
+        harness.check(trigger.title == "触发键：自定义" &&
+                      buttons?.items.last?.state == .on,
+                      "学习到 8 后顶层标题自定义、自定义项 ●",
+                      trigger.title)
         delegate.setPanButtonForSelfTest(3)
 
-        let submenuCounts = [speed?.items.count ?? 0,
-                             pan?.items.count ?? 0,
-                             buttons?.items.count ?? 0]
-        harness.check(submenuCounts.allSatisfy { $0 <= 3 },
-                      "每个子菜单 ≤3 项",
-                      "counts=\(submenuCounts)")
+        harness.check(delegate.axisLockForSelfTest == .target &&
+                      !titles.contains { $0.contains("轴锁定") },
+                      "无轴锁定菜单，内部策略恒按目标")
 
         // 授权项：false→true 后隐藏，并触发 tap 重建与菜单刷新。
         let auth = menu.items.first { $0.title.hasPrefix("辅助功能授权") }
@@ -4643,7 +4710,6 @@ enum SelfTest {
                       delegate.tapRebuildCountForSelfTest == tapBefore + 1 &&
                       delegate.menuRefreshCountForSelfTest > menuBefore &&
                       auth?.isHidden == true &&
-                      visibleAfter.contains { $0.title == "滚动速度" } &&
                       !visibleAfter.contains { $0.title.hasPrefix("辅助功能授权") },
                       "授权 false→true：tap 重建 + 菜单刷新 + 授权项隐藏",
                       "tap=\(tapCalls) menu=\(delegate.menuRefreshCountForSelfTest - menuBefore)")
@@ -4664,6 +4730,13 @@ enum SelfTest {
                       abs(d.double(forKey: "panSensitivity") - 1.25) < 1e-9 &&
                       d.integer(forKey: "settingsVersion") == 1,
                       "panButtonNumber/panSensitivity/settingsVersion 保留")
+        d.removeObject(forKey: "triggerButtonNumber")
+        let migrated = PanButtonMigration.resolved(
+            storedTrigger: nil,
+            legacy: Int64(d.integer(forKey: "panButtonNumber")))
+        d.set(Int(migrated), forKey: "triggerButtonNumber")
+        harness.check(migrated == 4 && d.integer(forKey: "triggerButtonNumber") == 4,
+                      "旧3迁移并持久化为后退键4")
         d.removePersistentDomain(forName: suite)
 
         harness.check(ScrollSpeed.choices == [1.0, 0.7, 1.5] &&
@@ -5124,6 +5197,15 @@ enum SelfTest {
 }
 
 // MARK: - 入口
+
+if CommandLine.arguments.contains("--mouse-buttons") {
+    let count = MouseButtonEnumerator.currentButtonCount()
+    let numbers = MouseButtonCatalog.menuButtonNumbers(buttonCount: count)
+    let names = numbers.map { MouseButtonCatalog.name(for: Int64($0)) }
+    print("mouseButtonCount=\(count.map(String.init) ?? "nil")")
+    print("menuButtons=\(names.joined(separator: ","))")
+    exit(0)
+}
 
 if CommandLine.arguments.contains("--probe") {
     ProbeCLI.run()

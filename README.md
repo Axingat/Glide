@@ -35,39 +35,49 @@ codesign -dv "Wheel Inertia.app"
 ## 菜单
 
 ```
-● 启用平移 ✓ 按键3
+● 启用
   辅助功能授权（未授权，点此请求…）   ← 仅未授权时出现
   滚动速度 ▸  ●1.0× / 0.7× / 1.5×
-  平移设置 ▸
-    平移按键 ▸  ●后退键(3) / 中键(2) / 学习其他键…
-    方向反转
+  触发键：后退键 ▸  左键 / 右键 / 中键 / 后退键 / 前进键 / 自定义…
 ────────
   恢复默认
   退出 Wheel Inertia
 ```
 
 - 「滚动速度」同时缩放拖动位移与松手动量；档位 1.0× / 0.7× / 1.5×，旧值吸附到最近档（2.0→1.5，0.5→0.7）。
-- 轴锁定固定为「按目标」：AX 探测的 horizontalOnly/verticalOnly/both/none/rangeUnknown 逻辑保留，但用户不能改。
+- 轴锁定固定为「按目标」：AX 探测的 horizontalOnly/verticalOnly/both/none/rangeUnknown 逻辑保留，用户不可改。
+- 「触发键」子菜单会通过 `IOHIDManager` 读取当前鼠标 Button 页数量；失败时回退 `左键/右键/中键/后退键/前进键/自定义…`。
 - 手感参数写死：`rate=0.998/ms`、停止阈值 `0.005pt/ms`、动量封顶 `8000pt/s`、拖动每轴每 tick 10pt，不再暴露菜单。
 - 设置保存在 `UserDefaults`（bundle id `local.wheel-inertia`）。启动时一次性清理旧键 `speedMultiplier/decay/stopThreshold/backButtonNumber/panReverse/maxVelocity`。
 
-## 平移按键
+## 触发键
 
-默认是**后退键**（`buttonNumber 3`）。菜单「平移设置 > 平移按键」只有三项：
+默认是**后退键**（HID button 4）。顶层「触发键：后退键 ▸」子菜单只列当前鼠标真实存在的按钮：
 
 ```
-● 后退键(3)
-  中键(2)
-  学习其他键…
+  左键
+  右键
+  中键
+● 后退键
+  前进键
+  自定义…
 ```
 
-- **学习其他键**：点这一项后菜单关闭；下一次按下任意鼠标键（0–31）就会记录为平移按键，并吞掉这次点击。此时父项标题显示 `平移按键：其他键 8`，学习项前显示 `●`。
+- `IOHIDManager` 匹配 Generic Desktop/Mouse，读 Button 页 usage max；多个鼠标取按钮数最多者。
+- 无线设备未就绪、枚举失败无权限：回退五项默认列表。
+- 超过 5 个的额外键不单列；选「自定义…」进入学习（0–31），标题显示 `触发键：自定义`，不显示数字。
 - 允许绑到左键/右键，但这会拦截正常点击/拖动；打不开菜单时用终端恢复：
 
 ```sh
-defaults write local.wheel-inertia panButtonNumber -int 3
+defaults write local.wheel-inertia triggerButtonNumber -int 4
 pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'
 open "Wheel Inertia.app"
+```
+
+查看本机枚举：
+
+```sh
+"Wheel Inertia.app/Contents/MacOS/WheelInertia" --mouse-buttons
 ```
 
 ## 2D 平移与方向
@@ -77,7 +87,6 @@ open "Wheel Inertia.app"
 - 方向读全局 `com.apple.swipescrolldirection`（1 = 自然；缺键按自然=1）：
   - 自然滚动：向上拖 = 触控板双指上推同方向，向右拖 = 内容跟着手走（视口向左滚）。
   - 关闭自然滚动：两轴自动反过来。
-  - 「平移方向反转」再整体反相，覆盖两轴，默认关。
 - 每次按下平移按键时会重新读取自然滚动设置；在系统设置里切换后，下一次按住即生效。
 - **轴策略固定为按目标**：按下触发键时后台 AX 探测光标下目标的滚动条方向：
   - `horizontalOnly`：强制只发 axis2；竖向抖/斜移忽略。
@@ -106,7 +115,7 @@ open "Wheel Inertia.app"
 pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'; open "Wheel Inertia.app"; tail -f /tmp/wheel-inertia-debug-pan.log
 ```
 
-- 首行打印 `ax=` / `post=` / `natural=` / `axisLock=` / `speed=` / 平移按键；确认 `ax=true` 且 `post=true`（ad-hoc 重建后授权可能失效）。`axisLock=target` 时还会打印 AX 探测结果/耗时/缓存。
+- 首行打印 `ax=` / `post=` / `natural=` / `axisLock=` / `speed=` / 触发键；确认 `ax=true` 且 `post=true`（ad-hoc 重建后授权可能失效）。`axisLock=target` 时还会打印 AX 探测结果/耗时/缓存。
 - 每帧 emit 行包含 `emit wheelGrid axis=... delta=... continuous=1 point/fixed... scrollPhase=0 momentumPhase=0 dt=...`；另有 `axis switch ... reason=...`、`pan start axisLock=...`、`grid tick`、首个 action 耗时、`probe prewarm ...`。
 - 拖动时打印光标 `point=(x,y)` 与 `raw=(x,y)`（`kCGMouseEventDeltaX/Y` 原始相对位移）、`swallow down/up/drag button=`。
 - 在 Finder 列视图末端复现时，日志能直接分开：
@@ -157,16 +166,15 @@ pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'; open "Wheel Inertia.ap
 **先退出 Mos / SmoothScroll / Mac Mouse Fix 等会改写鼠标事件的工具。**
 
 1. 打开一个可横向/纵向滚动的区域（Safari 宽网页/长网页、Preview PDF、Finder）。
-2. 菜单「平移设置 > 平移按键 > 学习/捕获」，按一下你想用的键（例如后退键）。
+2. 菜单「触发键 ▸ 自定义…」，按一下你想用的键。
 3. 按住该键，向上/下/左/右拖动：
    - 自然滚动开启时方向跟手（向上拖=内容上移/视口下滚；向右拖=内容右移/视口左滚）；
    - 松手后：按目标锁定只沿当前主轴指数减速；none/rangeUnknown 两轴各自减速。
 4. 在系统设置切换「自然滚动」，再按住拖动：方向应自动反过来。
-5. 打开「平移方向反转」：两轴方向同时反过来；再关掉恢复。
-6. 在只有横滚/只有竖滚/两者都有的窗口分别拖动；无限画布应能斜拖。轴策略固定为按目标，无菜单可切。
-7. 快速短按（不移动）：该按键的点击应被重放，例如后退键仍然后退。
-8. 按其他鼠标键（前进、中键等）：完全不受影响，也不会触发平移。
-9. 菜单关掉「启用平移」：所有鼠标事件恢复原生行为，App 不再拦截。
+5. 在只有横滚/只有竖滚/两者都有的窗口分别拖动；无限画布应能斜拖。轴策略固定为按目标，无菜单可切。
+6. 快速短按（不移动）：该按键的点击应被重放，例如后退键仍然后退。
+7. 按其他鼠标键（前进、中键等）：完全不受影响，也不会触发平移。
+8. 菜单关掉「启用」：所有鼠标事件恢复原生行为，App 不再拦截。
 
 ## 已知坑
 
@@ -177,7 +185,8 @@ pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'; open "Wheel Inertia.ap
 - **自然滚动是全局设置**：切换后下一次按住平移按键生效，不需要重启 App。
 - **ad-hoc 签名 + TCC**：每次重新构建 `Wheel Inertia.app` 的代码签名都会变，辅助功能授权可能失效；到系统设置里删掉旧条目再重新添加。
 - **安全输入 / 全屏独占应用**：事件 tap 可能收不到事件；此时不会拦截也不会合成。
-- **键号范围 0–31**：学习模式只捕获这个范围；其他键号不会绑定。
+- **触发键 0–31**：自定义学习只捕获这个范围；其他键号不会绑定。
+- **按钮枚举需要 IOHID 可读**：没有 Input Monitoring/权限或无线鼠标未就绪时会回退默认五项。
 - **普通滚轮不处理**：没有任何滚轮平滑/惯性；滚轮事件甚至不在事件 tap 的 mask 里。
 - **HID 无相位 wheel 与 Accessibility Zoom**：OpenLogi 记录过 HID 投无相位 wheel 会劫持「按住修饰键滚动缩放」；本工具不接管普通滚轮、也不实现 zoom 事件类型，这一层刻意不进。若系统开启该缩放，按住其修饰键滚轮仍走系统原逻辑。
 
