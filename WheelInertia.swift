@@ -673,6 +673,51 @@ struct PanMachine {
             return delta == 0 ? [] : [.scroll(axis: axis, delta: delta, phase: .changed)]
         }
 
+        if hasBegunAny {
+            // free -> dominant 的中途探测切换：保留已开始的轴，不重复 began。
+            let main: ScrollAxis = abs(move.horizontal) >= abs(move.vertical)
+                ? .horizontal : .vertical
+            var actions: [Action] = []
+            if main == .horizontal {
+                if hasBegunVertical {
+                    hasBegunVertical = false
+                    actions.append(.scroll(axis: .vertical, delta: 0, phase: .ended))
+                }
+                if hasBegunHorizontal {
+                    if move.horizontal != 0 {
+                        actions.append(.scroll(axis: .horizontal,
+                                               delta: move.horizontal,
+                                               phase: .changed))
+                    }
+                } else {
+                    hasBegunHorizontal = true
+                    actions.append(.scroll(axis: .horizontal,
+                                           delta: move.horizontal,
+                                           phase: .began))
+                }
+            } else {
+                if hasBegunHorizontal {
+                    hasBegunHorizontal = false
+                    actions.append(.scroll(axis: .horizontal, delta: 0, phase: .ended))
+                }
+                if hasBegunVertical {
+                    if move.vertical != 0 {
+                        actions.append(.scroll(axis: .vertical,
+                                               delta: move.vertical,
+                                               phase: .changed))
+                    }
+                } else {
+                    hasBegunVertical = true
+                    actions.append(.scroll(axis: .vertical,
+                                           delta: move.vertical,
+                                           phase: .began))
+                }
+            }
+            lockedAxis = main
+            switchVotes = 0
+            return actions
+        }
+
         pendingHorizontal += move.horizontal
         pendingVertical += move.vertical
         guard maxMovement >= Self.axisLockThreshold else { return [] }
@@ -713,6 +758,43 @@ struct PanMachine {
     private mutating func forcedMoved(_ axis: ScrollAxis, _ move: PanDelta) -> [Action] {
         pendingHorizontal += move.horizontal
         pendingVertical += move.vertical
+
+        if lockedAxis == nil && hasBegunAny {
+            // free -> 强制单轴的中途切换：结束另一轴；已开始的主轴只发 changed。
+            let other: ScrollAxis = axis == .horizontal ? .vertical : .horizontal
+            var actions: [Action] = []
+            if other == .horizontal, hasBegunHorizontal {
+                hasBegunHorizontal = false
+                actions.append(.scroll(axis: .horizontal, delta: 0, phase: .ended))
+            }
+            if other == .vertical, hasBegunVertical {
+                hasBegunVertical = false
+                actions.append(.scroll(axis: .vertical, delta: 0, phase: .ended))
+            }
+            lockedAxis = axis
+            switchVotes = 0
+            let delta = axis == .horizontal ? move.horizontal : move.vertical
+            if axis == .horizontal {
+                if hasBegunHorizontal {
+                    if delta != 0 {
+                        actions.append(.scroll(axis: .horizontal, delta: delta, phase: .changed))
+                    }
+                } else {
+                    hasBegunHorizontal = true
+                    actions.append(.scroll(axis: .horizontal, delta: delta, phase: .began))
+                }
+            } else {
+                if hasBegunVertical {
+                    if delta != 0 {
+                        actions.append(.scroll(axis: .vertical, delta: delta, phase: .changed))
+                    }
+                } else {
+                    hasBegunVertical = true
+                    actions.append(.scroll(axis: .vertical, delta: delta, phase: .began))
+                }
+            }
+            return actions
+        }
 
         if lockedAxis == nil {
             guard maxMovement >= Self.axisLockThreshold else { return [] }
@@ -4075,6 +4157,27 @@ enum SelfTest {
         harness.check(abs(abs(stats.total) - 6) < 0.001,
                       "判定期位移守恒 6 pt",
                       "total=\(stats.total)")
+
+        // 无缓存先自由发，随后 probe 返回 both：只能收尾次轴，不能重复 began。
+        var transition = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                       invert: false,
+                                                       naturalScrolling: true,
+                                                       axisLock: .target))
+        _ = transition.mouseDown(button: 3, at: point(100, 100), timestamp: 0)
+        transition.applyProbe(.none)
+        var transitionActions = transition.mouseMoved(to: point(100, 100),
+                                                       rawDelta: CGSize(width: 6, height: 6),
+                                                       timestamp: 0.001)
+        transition.applyProbe(.both)
+        transitionActions += transition.mouseMoved(to: point(100, 100),
+                                                    rawDelta: CGSize(width: 6, height: 6),
+                                                    timestamp: 0.002)
+        let th = sequenceStats(transitionActions, axis: .horizontal)
+        let tv = sequenceStats(transitionActions, axis: .vertical)
+        harness.check(th.began == 1 && th.changedWithoutBegin == 0 &&
+                      tv.began == 1 && tv.ended == 1,
+                      "free→both 中途切换不重复 began",
+                      "h=(\(th.began),\(th.changedWithoutBegin)) v=(\(tv.began),\(tv.ended))")
 
         var cache = ProbeCache(ttl: 45)
         cache.put("app:demo", .none, now: 100)
