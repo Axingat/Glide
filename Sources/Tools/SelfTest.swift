@@ -82,6 +82,9 @@ enum SelfTest {
         testCustomTriggerWindow(&harness)
         testCopyPaste(&harness)
         testGestureZoomEventShape(&harness)
+        testZoomAccumulation(&harness)
+        testZoomFrameCap(&harness)
+        testZoomEndedAfterIdle(&harness)
         testBundleMetadata(&harness)
         testAsyncLog(&harness)
         testSettingsDomainMigration(&harness)
@@ -432,6 +435,64 @@ enum SelfTest {
             harness.check(SyntheticScroll.isMine(event),
                           "\(phases[i]) 自识别标记")
         }
+    }
+
+    private static func testZoomAccumulation(_ harness: inout Harness) {
+        print("\n[缩放] 累积 / 相位")
+        harness.check(abs(ZoomEngine.magnificationPerPoint - 0.0016) < 1e-12 &&
+                      abs(ZoomEngine.pointsPerDetent * ZoomEngine.magnificationPerPoint - 0.05) < 1e-12,
+                      "一格 31.25pt × 0.0016 = 0.05")
+        var engine = ZoomEngine()
+        let first = engine.consume(wheelPoints: ZoomEngine.pointsPerDetent, at: 0)
+        let second = engine.consume(wheelPoints: ZoomEngine.pointsPerDetent, at: 0.002)
+        let third = engine.consume(wheelPoints: ZoomEngine.pointsPerDetent, at: 0.004)
+        let tick = engine.tick(at: 0.008)
+        let frames = first + second + third + tick
+        harness.check(abs((first.first?.magnification ?? 0) - 0.05) < 1e-9,
+                      "第一格 = 0.05", "\(first)")
+        harness.check(frames.first?.phase == .began && frames.last?.phase == .changed,
+                      "连续滚轮：began → changed",
+                      "\(frames)")
+        harness.check(abs(frames.reduce(0) { $0 + $1.magnification } - 0.15) < 1e-9,
+                      "连续 3 格总 magnification = 0.15",
+                      "\(frames)")
+    }
+
+    private static func testZoomFrameCap(_ harness: inout Harness) {
+        print("\n[缩放] 单帧封顶 0.25")
+        var engine = ZoomEngine()
+        let first = engine.consume(wheelPoints: ZoomEngine.pointsPerDetent * 10, at: 0)
+        var total = first.reduce(0) { $0 + $1.magnification }
+        var frames = first
+        for i in 1...10 {
+            let next = engine.tick(at: Double(i) * 0.008)
+            frames += next
+            total += next.reduce(0) { $0 + $1.magnification }
+        }
+        harness.check(frames.allSatisfy { abs($0.magnification) <= 0.25 + 1e-9 },
+                      "每帧 ≤ 0.25",
+                      "\(frames.map(\.magnification))")
+        harness.check(abs(total - 0.50) < 1e-9,
+                      "10 格总量 0.50 不丢",
+                      "total=\(total)")
+    }
+
+    private static func testZoomEndedAfterIdle(_ harness: inout Harness) {
+        print("\n[缩放] 停 100ms 发 ended")
+        var engine = ZoomEngine()
+        let began = engine.consume(wheelPoints: ZoomEngine.pointsPerDetent, at: 0)
+        let beforeIdle = engine.flush(at: 0.099)
+        let ended = engine.flush(at: 0.100)
+        let repeatFlush = engine.flush(at: 0.200)
+        harness.check(!began.isEmpty && beforeIdle.isEmpty,
+                      "100ms 前不发 ended",
+                      "began=\(began) before=\(beforeIdle)")
+        harness.check(ended.count == 1 && ended.first?.phase == .ended,
+                      "idle 100ms 发一帧 ended",
+                      "\(ended)")
+        harness.check(repeatFlush.isEmpty && !engine.isActive,
+                      "重复 flush 不再产出",
+                      "\(repeatFlush)")
     }
 
     private static func testBundleMetadata(_ harness: inout Harness) {
