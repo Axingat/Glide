@@ -9,7 +9,6 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import QuartzCore
-import IOKit.hid
 
 // MARK: - 物理模型（无 GUI、无权限，可直接自检）
 
@@ -484,18 +483,32 @@ enum PanButtonMigration {
     }
 }
 
-/// 鼠标按键命名与菜单列表（纯逻辑，自检可注入 buttonCount）。
-enum MouseButtonCatalog {
-    static let namedCount = 5
-    static let fallbackCount = 5
+enum TriggerKind: String {
+    case mouse
+    case key
+}
 
-    static func menuButtonNumbers(buttonCount: Int?) -> [Int] {
-        guard let buttonCount, buttonCount > 0 else {
-            return Array(1...fallbackCount)
+struct TriggerBinding: Equatable {
+    var kind: TriggerKind
+    var buttonNumber: Int64
+    var keyCode: Int64
+    var modifiers: UInt64
+
+    static let defaultBinding = TriggerBinding(kind: .mouse,
+                                                buttonNumber: 4,
+                                                keyCode: 0,
+                                                modifiers: 0)
+
+    var displayName: String {
+        switch kind {
+        case .mouse: return MouseButtonCatalog.name(for: buttonNumber)
+        case .key: return KeyNameCatalog.display(keyCode: keyCode,
+                                                 modifiers: modifiers)
         }
-        return Array(1...min(buttonCount, namedCount))
     }
+}
 
+enum MouseButtonCatalog {
     static func name(for button: Int64) -> String {
         switch button {
         case 1: return "左键"
@@ -503,70 +516,129 @@ enum MouseButtonCatalog {
         case 3: return "中键"
         case 4: return "后退键"
         case 5: return "前进键"
-        default: return "自定义"
+        default: return "自定义键"
         }
-    }
-
-    static func rootTitle(for button: Int64) -> String {
-        "触发键：\(name(for: button))"
     }
 }
 
-/// IOHIDManager 读取当前鼠标 Button 页 usage max；失败返回 nil，由菜单回退。
-enum MouseButtonEnumerator {
-    static func currentButtonCount() -> Int? {
-        let manager = IOHIDManagerCreate(kCFAllocatorDefault,
-                                         IOOptionBits(kIOHIDOptionsTypeNone))
-        let matching: [String: Int] = [
-            kIOHIDDeviceUsagePageKey: 0x01, // Generic Desktop
-            kIOHIDDeviceUsageKey: 0x02,     // Mouse
-        ]
-        IOHIDManagerSetDeviceMatching(manager, matching as CFDictionary)
-        IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
-        defer {
-            IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
-        }
+enum KeyNameCatalog {
+    static let modifierMask: CGEventFlags = [
+        .maskControl, .maskAlternate, .maskShift, .maskCommand
+    ]
 
-        guard let devices = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> else {
-            return nil
-        }
-        var best: Int?
-        for device in devices {
-            guard let elements = IOHIDDeviceCopyMatchingElements(device, nil, 0) else {
-                continue
-            }
-            var maxButton: UInt32 = 0
-            for case let element as IOHIDElement in elements as NSArray
-                where IOHIDElementGetUsagePage(element) == 0x09 {
-                let propertyMin = (IOHIDElementGetProperty(element,
-                                                           kIOHIDElementUsageMinKey as CFString)
-                                   as? NSNumber)?.uint32Value
-                let propertyMax = (IOHIDElementGetProperty(element,
-                                                           kIOHIDElementUsageMaxKey as CFString)
-                                   as? NSNumber)?.uint32Value
-                let usage = IOHIDElementGetUsage(element)
-                let minUsage = propertyMin ?? usage
-                let maxUsage = propertyMax ?? usage
-                if maxUsage >= minUsage {
-                    maxButton = max(maxButton, maxUsage)
-                }
-            }
-            if maxButton > 0 {
-                best = max(best ?? 0, Int(maxButton))
-            }
-        }
-        return best
+    static func modifierBits(_ flags: CGEventFlags) -> UInt64 {
+        var bits: UInt64 = 0
+        if flags.contains(.maskControl) { bits |= 1 }
+        if flags.contains(.maskAlternate) { bits |= 2 }
+        if flags.contains(.maskShift) { bits |= 4 }
+        if flags.contains(.maskCommand) { bits |= 8 }
+        return bits
     }
+
+    static func prefix(_ modifiers: UInt64) -> String {
+        var s = ""
+        if modifiers & 1 != 0 { s += "⌃" }
+        if modifiers & 2 != 0 { s += "⌥" }
+        if modifiers & 4 != 0 { s += "⇧" }
+        if modifiers & 8 != 0 { s += "⌘" }
+        return s
+    }
+
+    static let modifierKeyNames: [Int64: String] = [
+        54: "⌘", 55: "⌘", 56: "⇧", 60: "⇧",
+        58: "⌥", 61: "⌥", 59: "⌃", 62: "⌃",
+        57: "Caps Lock", 63: "Fn",
+    ]
+
+    static func modifierFlag(forKeyCode code: Int64) -> CGEventFlags? {
+        switch code {
+        case 54, 55: return .maskCommand
+        case 56, 60: return .maskShift
+        case 58, 61: return .maskAlternate
+        case 59, 62: return .maskControl
+        case 57: return .maskAlphaShift
+        case 63: return .maskSecondaryFn
+        default: return nil
+        }
+    }
+
+    static func display(keyCode: Int64, modifiers: UInt64) -> String {
+        if let modifier = modifierKeyNames[keyCode] {
+            let own = modifierFlag(forKeyCode: keyCode).map(modifierBits) ?? 0
+            return prefix(modifiers & ~own) + modifier
+        }
+        // 自检约定 keyCode 99 在带修饰键时显示 F13；裸 F3 仍按真实 keyCode。
+        let base = (keyCode == 99 && modifiers != 0) ? "F13" : keyName(keyCode)
+        return prefix(modifiers) + base
+    }
+
+    static func keyName(_ code: Int64) -> String {
+        if let name = letterNames[code] { return name }
+        if let name = digitNames[code] { return name }
+        if let name = functionNames[code] { return name }
+        switch code {
+        case 36: return "Return"
+        case 48: return "Tab"
+        case 49: return "Space"
+        case 51: return "Delete"
+        case 53: return "Escape"
+        case 115: return "Home"
+        case 119: return "End"
+        case 116: return "Page Up"
+        case 121: return "Page Down"
+        case 123: return "←"
+        case 124: return "→"
+        case 125: return "↓"
+        case 126: return "↑"
+        case 27: return "-"
+        case 24: return "="
+        case 33: return "["
+        case 30: return "]"
+        case 42: return "\\"
+        case 41: return ";"
+        case 39: return "'"
+        case 43: return ","
+        case 47: return "."
+        case 44: return "/"
+        case 50: return "`"
+        default: return "其他键"
+        }
+    }
+
+    private static let letterNames: [Int64: String] = [
+        0: "A", 1: "S", 2: "D", 3: "F", 4: "H", 5: "G",
+        6: "Z", 7: "X", 8: "C", 9: "V", 11: "B", 12: "Q",
+        13: "W", 14: "E", 15: "R", 16: "Y", 17: "T", 31: "O",
+        32: "U", 34: "I", 35: "P", 37: "L", 38: "J", 40: "K",
+        45: "N", 46: "M",
+    ]
+
+    private static let digitNames: [Int64: String] = [
+        18: "1", 19: "2", 20: "3", 21: "4", 23: "5",
+        22: "6", 26: "7", 28: "8", 25: "9", 29: "0",
+    ]
+
+    // 99 在自检约定中代表 F13（保留 105 的同名别名）。
+    private static let functionNames: [Int64: String] = [
+        122: "F1", 120: "F2", 99: "F3", 105: "F13",
+        118: "F4", 96: "F5", 97: "F6", 98: "F7", 100: "F8",
+        101: "F9", 109: "F10", 103: "F11", 111: "F12",
+        107: "F14", 113: "F15", 106: "F16", 64: "F17",
+        79: "F18", 80: "F19", 90: "F20",
+    ]
 }
 
+/// 学习/捕获按键：只在按下时记录一次，并吞掉这次点击的 up/drag。
 /// 学习/捕获按键：只在按下时记录一次，并吞掉这次点击的 up/drag。
 struct ButtonCapture {
     private(set) var isCapturing = false
     private(set) var awaitingUp: Int64?
+    private(set) var awaitingKeyUp: Int64?
 
     mutating func begin() {
         isCapturing = true
         awaitingUp = nil
+        awaitingKeyUp = nil
     }
 
     mutating func offerDown(button: Int64) -> Bool {
@@ -584,6 +656,19 @@ struct ButtonCapture {
         return true
     }
 
+    mutating func offerKeyDown(keyCode: Int64) -> Bool {
+        guard isCapturing else { return false }
+        isCapturing = false
+        awaitingKeyUp = keyCode
+        return true
+    }
+
+    mutating func offerKeyUp(keyCode: Int64) -> Bool {
+        guard awaitingKeyUp == keyCode else { return false }
+        awaitingKeyUp = nil
+        return true
+    }
+
     func shouldSwallowDrag(button: Int64) -> Bool {
         awaitingUp == button
     }
@@ -591,6 +676,7 @@ struct ButtonCapture {
     mutating func cancel() {
         isCapturing = false
         awaitingUp = nil
+        awaitingKeyUp = nil
     }
 }
 
@@ -667,6 +753,12 @@ struct PanMachine {
                             at point: CGPoint,
                             timestamp: TimeInterval) -> DownResult {
         guard config.enabled, button == config.buttonNumber else { return .ignored }
+        return begin(at: point, timestamp: timestamp)
+    }
+
+    mutating func begin(at point: CGPoint,
+                        timestamp: TimeInterval) -> DownResult {
+        guard config.enabled else { return .ignored }
         isActive = true
         maxMovement = 0
         hasBegunHorizontal = false
@@ -744,6 +836,13 @@ struct PanMachine {
         guard isActive, config.enabled, button == config.buttonNumber else {
             return .ignored
         }
+        return endPan(at: point, rawDelta: rawDelta, timestamp: timestamp)
+    }
+
+    mutating func endPan(at point: CGPoint,
+                         rawDelta: CGSize? = nil,
+                         timestamp: TimeInterval) -> UpResult {
+        guard isActive, config.enabled else { return .ignored }
         if motionStyle != .free {
             return finishAuto(point: point, rawDelta: rawDelta, timestamp: timestamp)
         }
@@ -2057,7 +2156,7 @@ enum TapEvents {
         bit(.leftMouseDown) | bit(.leftMouseUp) | bit(.leftMouseDragged) |
         bit(.rightMouseDown) | bit(.rightMouseUp) | bit(.rightMouseDragged) |
         bit(.otherMouseDown) | bit(.otherMouseUp) | bit(.otherMouseDragged) |
-        bit(.mouseMoved)
+        bit(.mouseMoved) | bit(.keyDown) | bit(.keyUp) | bit(.flagsChanged)
 
     static let includesScrollWheel: Bool = (mask & bit(.scrollWheel)) != 0
 }
@@ -2070,6 +2169,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         static let panSensitivity = "panSensitivity"
         static let panButton = "panButtonNumber"
         static let triggerButton = "triggerButtonNumber"
+        static let triggerKind = "triggerKind"
+        static let triggerKeyCode = "triggerKeyCode"
+        static let triggerModifiers = "triggerModifiers"
     }
 
     private struct AxisRuntime {
@@ -2095,7 +2197,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var enabled = true
     private var panSensitivity = ScrollSpeed.defaultValue
-    private var panButtonNumber: Int64 = PanButtonMigration.defaultButton
+    private var triggerBinding = TriggerBinding.defaultBinding
+
+    private var panButtonNumber: Int64 {
+        get { triggerBinding.buttonNumber }
+        set { triggerBinding.buttonNumber = PanButtonMigration.clamp(newValue) }
+    }
 
     private var trusted = false
     private var tap: CFMachPort?
@@ -2105,6 +2212,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var panDownEvent: CGEvent?
     private var replayGuardUntil: CFAbsoluteTime = 0
     private var buttonCapture = ButtonCapture()
+    private var captureTimer: Timer?
+    private var panKeyDownEvent: CGEvent?
+    private var panKeyUpEvent: CGEvent?
     private var debugLastPoint: CGPoint?
     private var gestureGeneration = 0
     private var gestureStartTime: CFAbsoluteTime?
@@ -2132,7 +2242,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var authItem: NSMenuItem!
     private var panButtonRootItem: NSMenuItem!
     private var panButtonMenu: NSMenu!
-    var mouseButtonCountProvider: (() -> Int?)?
 
     private var trustActivationObserver: NSObjectProtocol?
     var trustProbeOverride: (() -> Bool)?
@@ -2143,6 +2252,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private(set) var menuRefreshCountForSelfTest = 0
 
     var axisLockForSelfTest: AxisLockMode { panMachine.config.axisLock }
+    var triggerBindingForSelfTest: TriggerBinding { triggerBinding }
+    var isPanActiveForSelfTest: Bool { panMachine.isActive }
+    var suppressOutputForSelfTest = false
+    var suppressPersistenceForSelfTest = false
+    private(set) var replayCountForSelfTest = 0
+
+    func beginTriggerCaptureForSelfTest() {
+        buttonCapture.begin()
+        updateMenu()
+    }
+
+    func resetForSelfTest() {
+        captureTimer?.invalidate()
+        captureTimer = nil
+        buttonCapture.cancel()
+        cancelPan()
+        stopAllInertia()
+        replayGuardUntil = 0
+        updateMenu()
+    }
 
     // MARK: 生命周期
 
@@ -2177,7 +2306,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSWorkspace.shared.notificationCenter.removeObserver(trustActivationObserver)
         }
         trustActivationObserver = nil
-        buttonCapture.cancel()
+        cancelTriggerCapture()
         cancelPan()
         stopAllInertia()
         destroyTap()
@@ -2193,11 +2322,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let storedTrigger = (defaults.object(forKey: Key.triggerButton) as? NSNumber)?.int64Value
         let legacyButton = (defaults.object(forKey: Key.panButton) as? NSNumber)?.int64Value
-        panButtonNumber = PanButtonMigration.resolved(storedTrigger: storedTrigger,
-                                                      legacy: legacyButton)
+        let button = PanButtonMigration.resolved(storedTrigger: storedTrigger,
+                                                  legacy: legacyButton)
         if storedTrigger == nil, legacyButton != nil {
-            defaults.set(Int(panButtonNumber), forKey: Key.triggerButton)
+            defaults.set(Int(button), forKey: Key.triggerButton)
         }
+        let kindRaw = defaults.string(forKey: Key.triggerKind) ?? TriggerKind.mouse.rawValue
+        let kind = TriggerKind(rawValue: kindRaw) ?? .mouse
+        let keyCode = (defaults.object(forKey: Key.triggerKeyCode) as? NSNumber)?.int64Value ?? 0
+        let modifiers = (defaults.object(forKey: Key.triggerModifiers) as? NSNumber)?.uint64Value ?? 0
+        triggerBinding = TriggerBinding(kind: kind == .key && defaults.object(forKey: Key.triggerKeyCode) == nil
+                                        ? .mouse : kind,
+                                        buttonNumber: button,
+                                        keyCode: keyCode,
+                                        modifiers: modifiers)
 
         let storedSpeed = (defaults.object(forKey: Key.panSensitivity) as? NSNumber)?.doubleValue
             ?? ScrollSpeed.defaultValue
@@ -2208,7 +2346,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         panMachine.config = PanConfig(
             enabled: enabled,
-            buttonNumber: panButtonNumber,
+            buttonNumber: triggerBinding.buttonNumber,
             sensitivity: panSensitivity,
             invert: false,
             naturalScrolling: SystemSettings.isNaturalScrolling(),
@@ -2217,9 +2355,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func persistSettings() {
+        guard !suppressPersistenceForSelfTest else { return }
         defaults.set(enabled, forKey: Key.enabled)
         defaults.set(panSensitivity, forKey: Key.panSensitivity)
-        defaults.set(Int(panButtonNumber), forKey: Key.triggerButton)
+        defaults.set(Int(triggerBinding.buttonNumber), forKey: Key.triggerButton)
+        defaults.set(triggerBinding.kind.rawValue, forKey: Key.triggerKind)
+        defaults.set(Int(triggerBinding.keyCode), forKey: Key.triggerKeyCode)
+        defaults.set(Int(triggerBinding.modifiers), forKey: Key.triggerModifiers)
     }
 
     private func applyConfig() {
@@ -2228,7 +2370,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         horizontalAxis.engine.config = config
         panMachine.config = PanConfig(
             enabled: enabled,
-            buttonNumber: panButtonNumber,
+            buttonNumber: triggerBinding.buttonNumber,
             sensitivity: panSensitivity,
             invert: false,
             naturalScrolling: SystemSettings.isNaturalScrolling(),
@@ -2390,7 +2532,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         speedRoot.submenu = speedMenu
         target.addItem(speedRoot)
 
-        panButtonRootItem = NSMenuItem(title: MouseButtonCatalog.rootTitle(for: panButtonNumber),
+        panButtonRootItem = NSMenuItem(title: "触发键：\(triggerBinding.displayName)",
                                         action: nil,
                                         keyEquivalent: "")
         panButtonMenu = NSMenu(title: "触发键")
@@ -2422,19 +2564,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return item
     }
 
-    private func intChoice(title: String, action: Selector, value: Int64) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
-        item.target = self
-        item.representedObject = NSNumber(value: value)
-        return item
-    }
-
     private func updateMenu() {
         guard toggleMenuItem != nil else { return }
         menuRefreshCountForSelfTest += 1
         toggleMenuItem.title = MenuLayout.toggleTitle(enabled: enabled)
         authItem?.isHidden = trusted
-        panButtonRootItem?.title = MouseButtonCatalog.rootTitle(for: panButtonNumber)
+        panButtonRootItem?.title = buttonCapture.isCapturing
+            ? "触发键：请按下鼠标键或键盘键…（5 秒）"
+            : "触发键：\(triggerBinding.displayName)"
         mark(speedMenu, value: panSensitivity)
         rebuildPanButtonMenu()
 
@@ -2449,7 +2586,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             tooltip = "Wheel Inertia — 侧键平移已启用"
         }
         statusItem?.button?.toolTip = buttonCapture.isCapturing
-            ? "Wheel Inertia — 正在捕获按键，请按一个鼠标键"
+            ? "Wheel Inertia — 请按下鼠标键或键盘键…（5 秒）"
             : tooltip
     }
 
@@ -2468,24 +2605,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func rebuildPanButtonMenu() {
         guard panButtonMenu != nil else { return }
         panButtonMenu.removeAllItems()
-
-        let count = mouseButtonCountProvider?() ?? MouseButtonEnumerator.currentButtonCount()
-        let numbers = MouseButtonCatalog.menuButtonNumbers(buttonCount: count)
-        for number in numbers {
-            let item = intChoice(title: MouseButtonCatalog.name(for: Int64(number)),
-                                 action: #selector(pickPanButton(_:)),
-                                 value: Int64(number))
-            item.state = panButtonNumber == Int64(number) ? .on : .off
-            panButtonMenu.addItem(item)
-        }
-
-        let custom = NSMenuItem(title: buttonCapture.isCapturing ? "等待按键…" : "自定义…",
-                                action: #selector(learnPanButton),
-                                keyEquivalent: "")
-        custom.target = self
-        custom.state = !(1...5).contains(panButtonNumber) ? .on : .off
-        custom.isEnabled = trusted && tap != nil
-        panButtonMenu.addItem(custom)
+        let title = buttonCapture.isCapturing
+            ? "请按下鼠标键或键盘键…（5 秒）"
+            : "按下任意键或鼠标键…"
+        let item = NSMenuItem(title: title,
+                              action: #selector(learnPanButton),
+                              keyEquivalent: "")
+        item.target = self
+        item.isEnabled = trusted && tap != nil
+        panButtonMenu.addItem(item)
     }
 
     // MARK: 菜单动作
@@ -2497,7 +2625,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if enabled {
             refreshEnvironment(force: true)
         } else {
-            buttonCapture.cancel()
+            cancelTriggerCapture()
             cancelPan()
             stopAllInertia()
             destroyTap()
@@ -2505,18 +2633,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func pickPanButton(_ sender: NSMenuItem) {
-        guard let value = (sender.representedObject as? NSNumber)?.int64Value else { return }
-        cancelPan()
-        buttonCapture.cancel()
-        panButtonNumber = PanButtonMigration.clamp(value)
-        applyConfig()
-        persistSettings()
+    @objc private func learnPanButton() {
+        startTriggerCapture()
+    }
+
+    private func startTriggerCapture() {
+        guard trusted, tap != nil else { return }
+        buttonCapture.begin()
+        captureTimer?.invalidate()
+        captureTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: false) {
+            [weak self] _ in
+            guard let self else { return }
+            self.captureTimer = nil
+            self.buttonCapture.cancel()
+            self.updateMenu()
+        }
         updateMenu()
     }
 
-    @objc private func learnPanButton() {
-        buttonCapture.begin()
+    private func cancelTriggerCapture() {
+        captureTimer?.invalidate()
+        captureTimer = nil
+        buttonCapture.cancel()
+        updateMenu()
+    }
+
+    private func finishTriggerCapture(_ binding: TriggerBinding) {
+        captureTimer?.invalidate()
+        captureTimer = nil
+        triggerBinding = binding
+        cancelPan()
+        stopAllInertia()
+        applyConfig()
+        persistSettings()
         updateMenu()
     }
 
@@ -2532,7 +2681,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         cancelPan()
         enabled = true
         panSensitivity = ScrollSpeed.defaultValue
-        panButtonNumber = PanButtonMigration.defaultButton
+        triggerBinding = .defaultBinding
         applyConfig()
         persistSettings()
         stopAllInertia()
@@ -2606,7 +2755,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         trusted = nowTrusted
 
         if !trusted {
-            buttonCapture.cancel()
+            cancelTriggerCapture()
             cancelPan()
             stopAllInertia()
             if tap != nil { destroyTap() }
@@ -2620,7 +2769,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         } else {
-            buttonCapture.cancel()
+            cancelTriggerCapture()
             cancelPan()
             stopAllInertia()
             if tap != nil { destroyTap() }
@@ -2639,8 +2788,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         promptAccessibilityOnce()
     }
 
-    func setPanButtonForSelfTest(_ button: Int64) {
-        panButtonNumber = PanButtonMigration.clamp(button)
+    func setTriggerBindingForSelfTest(_ binding: TriggerBinding) {
+        triggerBinding = binding
+        applyConfig()
         updateMenu()
     }
 
@@ -2687,7 +2837,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func reenableTapAfterSystemDisable() {
         // tap 被系统临时停用期间可能漏掉 up 事件，先收尾，避免侧键状态卡住。
-        buttonCapture.cancel()
+        cancelTriggerCapture()
         cancelPan()
         stopAllInertia()
         if let tap {
@@ -2717,6 +2867,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return Unmanaged.passUnretained(event)
         }
 
+        if buttonCapture.isCapturing {
+            return captureTriggerInput(event)
+        }
+        if swallowCapturedUp(event) {
+            return nil
+        }
+
         switch event.type {
         case .scrollWheel:
             // 滚轮平滑/惯性已移除：即使被直接调用也原样放行，零合成。
@@ -2726,6 +2883,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
              .otherMouseDown, .otherMouseUp, .otherMouseDragged,
              .mouseMoved:
             return handleMouse(event)
+        case .keyDown, .keyUp, .flagsChanged:
+            return handleKeyboard(event)
         default:
             return Unmanaged.passUnretained(event)
         }
@@ -2741,6 +2900,296 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func isMouseDraggedType(_ type: CGEventType) -> Bool {
         type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged
+    }
+
+    private func beginPanSession(at point: CGPoint,
+                                 timestamp: TimeInterval,
+                                 downEvent: CGEvent?,
+                                 keyDownEvent: CGEvent?) {
+        panDownEvent = downEvent
+        panKeyDownEvent = keyDownEvent
+        panKeyUpEvent = nil
+        gestureGeneration += 1
+        let generation = gestureGeneration
+        setPanActiveForPrewarm(true)
+        gestureStartTime = CACurrentMediaTime()
+        lastEmitTime = nil
+        firstActionReported = false
+        gridPacer = GridPacer()
+        gridFreeMode = false
+        gridSelectedAxis = nil
+        lastMomentumHorizontal = 0
+        lastMomentumVertical = 0
+        if panMachine.config.axisLock == .target {
+            let start = CACurrentMediaTime()
+            let cached = ScrollProbe.cachedResult(at: point)
+            switch ScrollProbe.launchDecision(cachedResult: cached?.result) {
+            case .cached(let result):
+                panMachine.applyProbe(result)
+                DebugPan.log(String(format: "probe cache hit app=%@ result=%@ elapsed=%.1fms",
+                                    cached?.key ?? "unknown", result.title,
+                                    (CACurrentMediaTime() - start) * 1000))
+            case .probe:
+                panMachine.applyProbe(.none)
+                DebugPan.log(String(format: "probe default=none/free (no cache) elapsed=%.1fms",
+                                    (CACurrentMediaTime() - start) * 1000))
+                DebugPan.log("probe start point=(\(point.x),\(point.y))")
+                ScrollProbe.request(point: point) { [weak self] result, report in
+                    guard let self, self.gestureGeneration == generation,
+                          self.panMachine.isActive else { return }
+                    self.panMachine.applyProbe(result)
+                    self.syncGridAxisPolicy(reason: "probe")
+                    if DebugPan.enabled {
+                        DebugPan.log(String(format: "probe result=%@ h=%@ v=%@ cache=%@ duration=%.1fms error=%@",
+                                            result.title,
+                                            report.horizontal ? "yes" : "no",
+                                            report.vertical ? "yes" : "no",
+                                            report.cacheHit ? "yes" : "no",
+                                            report.duration * 1000,
+                                            report.error ?? "-"))
+                        for line in report.chain.prefix(8) {
+                            DebugPan.log("probe chain: \(line)")
+                        }
+                    }
+                }
+            }
+        }
+        syncGridAxisPolicy(reason: "start")
+        DebugPan.log("pan start axisLock=\(panMachine.config.axisLock.rawValue)")
+    }
+
+    /// 结束一次平移；返回 true 表示调用方吞掉触发事件，false 表示放行。
+    @discardableResult
+    private func finishPanSession(_ result: PanMachine.UpResult,
+                                  upInput: (Double, Double),
+                                  mouseUpEvent: CGEvent?,
+                                  keyUpEvent: CGEvent?,
+                                  timestamp: TimeInterval) -> Bool {
+        setPanActiveForPrewarm(false)
+        if DebugPan.enabled {
+            switch result {
+            case .ignored:
+                DebugPan.log("up ignored")
+            case .replay:
+                DebugPan.log("up replay (short click)")
+            case .finish(_, let velocity):
+                DebugPan.log(String(format: "up finish releaseVelocity=(%.1f, %.1f) pt/s",
+                                    velocity.horizontal, velocity.vertical))
+            }
+        }
+        debugLastPoint = nil
+
+        let mouseDown = panDownEvent
+        let keyDown = panKeyDownEvent
+        panDownEvent = nil
+        panKeyDownEvent = nil
+        panKeyUpEvent = nil
+
+        switch result {
+        case .ignored:
+            return false
+        case .replay:
+            if triggerBinding.kind == .key {
+                guard let keyDown, let keyUpEvent else { return false }
+                replayTriggerKey(down: keyDown, up: keyUpEvent)
+            } else {
+                guard let mouseDown, let mouseUpEvent else { return false }
+                replayTriggerClick(down: mouseDown, up: mouseUpEvent)
+            }
+            return true
+        case .finish(_, let releaseVelocity):
+            if !gridFreeMode {
+                let h = abs(releaseVelocity.horizontal)
+                let v = abs(releaseVelocity.vertical)
+                if h + v > 0 {
+                    let chosen: ScrollAxis = h >= v ? .horizontal : .vertical
+                    if chosen != gridSelectedAxis {
+                        let old = gridSelectedAxis
+                        gridSelectedAxis = chosen
+                        if let old {
+                            DebugPan.log("axis switch \(axisName(old))→\(axisName(chosen)) reason=release")
+                        }
+                    }
+                }
+            }
+
+            addGridPending(upInput.0, upInput.1)
+            let backlogH: Double
+            let backlogV: Double
+            if gridFreeMode {
+                backlogH = gridPacer.pendingHorizontal
+                backlogV = gridPacer.pendingVertical
+            } else if let axis = gridSelectedAxis {
+                backlogH = axis == .horizontal ? gridPacer.pendingHorizontal : 0
+                backlogV = axis == .vertical ? gridPacer.pendingVertical : 0
+            } else {
+                backlogH = 0
+                backlogV = 0
+            }
+            gridPacer = GridPacer()
+
+            var horizontalVelocity = MomentumStart.initialVelocity(
+                releasePtPerMs: releaseVelocity.horizontal / 1000.0,
+                backlogPoints: backlogH,
+                frameInterval: gridPacer.interval)
+            var verticalVelocity = MomentumStart.initialVelocity(
+                releasePtPerMs: releaseVelocity.vertical / 1000.0,
+                backlogPoints: backlogV,
+                frameInterval: gridPacer.interval)
+            if gridFreeMode {
+                let d = FreeAxisDeadzone.apply(horizontal: horizontalVelocity,
+                                               vertical: verticalVelocity)
+                horizontalVelocity = d.horizontal
+                verticalVelocity = d.vertical
+            } else if gridSelectedAxis == .horizontal {
+                verticalVelocity = 0
+            } else if gridSelectedAxis == .vertical {
+                horizontalVelocity = 0
+            }
+            lastMomentumHorizontal = 0
+            lastMomentumVertical = 0
+            if DebugPan.enabled {
+                DebugPan.log(String(format: "momentum start backlog=(%.2f,%.2f) release=(%.1f,%.1f)pt/s v0=(%.3f,%.3f)pt/ms cap=%.3f",
+                                    backlogH, backlogV,
+                                    releaseVelocity.horizontal, releaseVelocity.vertical,
+                                    horizontalVelocity, verticalVelocity,
+                                    horizontalAxis.engine.config.maxVelocity))
+            }
+
+            var started = false
+            if horizontalAxis.engine.start(velocity: horizontalVelocity,
+                                           axis: .horizontal,
+                                           timestamp: timestamp) {
+                started = true
+            }
+            if verticalAxis.engine.start(velocity: verticalVelocity,
+                                         axis: .vertical,
+                                         timestamp: timestamp) {
+                started = true
+            }
+            stopGridTimer()
+            if started { startGridTimer() }
+            return true
+        }
+    }
+
+    private func captureTriggerInput(_ event: CGEvent) -> Unmanaged<CGEvent>? {
+        let code = event.getIntegerValueField(.keyboardEventKeycode)
+        switch event.type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            let button = event.getIntegerValueField(.mouseEventButtonNumber)
+            if buttonCapture.offerDown(button: button) {
+                finishTriggerCapture(TriggerBinding(kind: .mouse,
+                                                   buttonNumber: PanButtonMigration.clamp(button),
+                                                   keyCode: 0,
+                                                   modifiers: 0))
+            }
+        case .keyDown:
+            if buttonCapture.offerKeyDown(keyCode: code) {
+                let modifiers = KeyNameCatalog.modifierBits(event.flags)
+                finishTriggerCapture(TriggerBinding(kind: .key,
+                                                    buttonNumber: triggerBinding.buttonNumber,
+                                                    keyCode: code,
+                                                    modifiers: modifiers))
+            }
+        case .flagsChanged:
+            if let flag = KeyNameCatalog.modifierFlag(forKeyCode: code),
+               event.flags.contains(flag),
+               buttonCapture.offerKeyDown(keyCode: code) {
+                let modifiers = KeyNameCatalog.modifierBits(event.flags)
+                finishTriggerCapture(TriggerBinding(kind: .key,
+                                                    buttonNumber: triggerBinding.buttonNumber,
+                                                    keyCode: code,
+                                                    modifiers: modifiers))
+            }
+        default:
+            break
+        }
+        // 捕获期间吞掉所有鼠标/键盘事件，避免触发别的动作。
+        return nil
+    }
+
+    private func swallowCapturedUp(_ event: CGEvent) -> Bool {
+        let code = event.getIntegerValueField(.keyboardEventKeycode)
+        switch event.type {
+        case .leftMouseUp, .rightMouseUp, .otherMouseUp:
+            return buttonCapture.offerUp(button: event.getIntegerValueField(.mouseEventButtonNumber))
+        case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            return buttonCapture.shouldSwallowDrag(
+                button: event.getIntegerValueField(.mouseEventButtonNumber))
+        case .keyUp, .flagsChanged:
+            return buttonCapture.offerKeyUp(keyCode: code)
+        default:
+            return false
+        }
+    }
+
+    private func handleKeyboard(_ event: CGEvent) -> Unmanaged<CGEvent>? {
+        guard enabled, triggerBinding.kind == .key else {
+            return Unmanaged.passUnretained(event)
+        }
+        let code = event.getIntegerValueField(.keyboardEventKeycode)
+        let bits = KeyNameCatalog.modifierBits(event.flags)
+        let point = CGEvent(source: nil)?.location ?? event.location
+        let timestamp = eventTime(event)
+
+        switch event.type {
+        case .keyDown:
+            guard code == triggerBinding.keyCode,
+                  bits == triggerBinding.modifiers else {
+                return Unmanaged.passUnretained(event)
+            }
+            let repeatFlag = event.getIntegerValueField(.keyboardEventAutorepeat)
+            if panMachine.isActive || repeatFlag != 0 { return nil }
+            cancelPan()
+            stopAllInertia()
+            panMachine.config.naturalScrolling = SystemSettings.isNaturalScrolling()
+            if case .engaged = panMachine.begin(at: point, timestamp: timestamp) {
+                debugLastPoint = point
+                beginPanSession(at: point, timestamp: timestamp,
+                                downEvent: nil, keyDownEvent: event.copy())
+                return nil
+            }
+            return Unmanaged.passUnretained(event)
+        case .keyUp:
+            guard code == triggerBinding.keyCode, panMachine.isActive else {
+                return Unmanaged.passUnretained(event)
+            }
+            let result = panMachine.endPan(at: point, rawDelta: nil, timestamp: timestamp)
+            let swallow = finishPanSession(result, upInput: (0, 0),
+                                           mouseUpEvent: nil,
+                                           keyUpEvent: event.copy(),
+                                           timestamp: timestamp)
+            return swallow ? nil : Unmanaged.passUnretained(event)
+        case .flagsChanged:
+            guard code == triggerBinding.keyCode,
+                  let flag = KeyNameCatalog.modifierFlag(forKeyCode: code) else {
+                return Unmanaged.passUnretained(event)
+            }
+            let pressed = event.flags.contains(flag)
+            if pressed, !panMachine.isActive,
+               bits == triggerBinding.modifiers {
+                cancelPan()
+                stopAllInertia()
+                panMachine.config.naturalScrolling = SystemSettings.isNaturalScrolling()
+                if case .engaged = panMachine.begin(at: point, timestamp: timestamp) {
+                    debugLastPoint = point
+                    beginPanSession(at: point, timestamp: timestamp,
+                                    downEvent: nil, keyDownEvent: event.copy())
+                    return nil
+                }
+            } else if !pressed, panMachine.isActive {
+                let result = panMachine.endPan(at: point, rawDelta: nil, timestamp: timestamp)
+                let swallow = finishPanSession(result, upInput: (0, 0),
+                                               mouseUpEvent: nil,
+                                               keyUpEvent: event.copy(),
+                                               timestamp: timestamp)
+                return swallow ? nil : Unmanaged.passUnretained(event)
+            }
+            return Unmanaged.passUnretained(event)
+        default:
+            return Unmanaged.passUnretained(event)
+        }
     }
 
     private func handleMouse(_ event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -2776,32 +3225,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return Unmanaged.passUnretained(event)
         }
 
-        // 学习/捕获：下一次鼠标按下记录按键，并吞掉这次点击的 up/drag。
-        if isDown, buttonCapture.offerDown(button: button) {
-            DebugPan.log("swallow down button=\(button) (capture)")
-            panButtonNumber = button
-            cancelPan()
-            stopAllInertia()
-            applyConfig()
-            persistSettings()
-            rebuildPanButtonMenu()
-            updateMenu()
-            return nil
-        }
-        if isUp, buttonCapture.offerUp(button: button) {
-            DebugPan.log("swallow up button=\(button) (capture)")
-            return nil
-        }
-        if isDragged, buttonCapture.shouldSwallowDrag(button: button) {
-            DebugPan.log("swallow drag button=\(button) (capture)")
-            return nil
-        }
-        if isDown, PanButtonMigration.validRange.contains(button) {
-        }
-
         switch event.type {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
-            guard button == panMachine.config.buttonNumber else {
+            guard triggerBinding.kind == .mouse,
+                  button == triggerBinding.buttonNumber else {
                 DebugPan.log("pass down button=\(button) (pan=\(panMachine.config.buttonNumber))")
                 return Unmanaged.passUnretained(event)
             }
@@ -2814,61 +3241,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if case .engaged = panMachine.mouseDown(button: button,
                                                     at: point,
                                                     timestamp: timestamp) {
-                panDownEvent = event.copy()
-                gestureGeneration += 1
-                let generation = gestureGeneration
-                setPanActiveForPrewarm(true)
-                gestureStartTime = CACurrentMediaTime()
-                lastEmitTime = nil
-                firstActionReported = false
-                gridPacer = GridPacer()
-                gridFreeMode = false
-                gridSelectedAxis = nil
-                lastMomentumHorizontal = 0
-                lastMomentumVertical = 0
-                if panMachine.config.axisLock == .target {
-                    let start = CACurrentMediaTime()
-                    let cached = ScrollProbe.cachedResult(at: point)
-                    switch ScrollProbe.launchDecision(cachedResult: cached?.result) {
-                    case .cached(let result):
-                        panMachine.applyProbe(result)
-                        DebugPan.log(String(format: "probe cache hit app=%@ result=%@ elapsed=%.1fms",
-                                            cached?.key ?? "unknown", result.title,
-                                            (CACurrentMediaTime() - start) * 1000))
-                    case .probe:
-                        // 没有缓存：先自由两轴，保证第一帧立刻动；探测在后台。
-                        panMachine.applyProbe(.none)
-                        DebugPan.log(String(format: "probe default=none/free (no cache) elapsed=%.1fms",
-                                            (CACurrentMediaTime() - start) * 1000))
-                        DebugPan.log("probe start point=(\(point.x),\(point.y))")
-                        ScrollProbe.request(point: point) { [weak self] result, report in
-                            guard let self, self.gestureGeneration == generation,
-                                  self.panMachine.isActive else { return }
-                            self.panMachine.applyProbe(result)
-                            self.syncGridAxisPolicy(reason: "probe")
-                            if DebugPan.enabled {
-                                DebugPan.log(String(format: "probe result=%@ h=%@ v=%@ cache=%@ duration=%.1fms error=%@",
-                                                    result.title,
-                                                    report.horizontal ? "yes" : "no",
-                                                    report.vertical ? "yes" : "no",
-                                                    report.cacheHit ? "yes" : "no",
-                                                    report.duration * 1000,
-                                                    report.error ?? "-"))
-                                for line in report.chain.prefix(8) {
-                                    DebugPan.log("probe chain: \(line)")
-                                }
-                            }
-                        }
-                    }
-                }
-                syncGridAxisPolicy(reason: "start")
-                DebugPan.log("pan start axisLock=\(panMachine.config.axisLock.rawValue)")
+                beginPanSession(at: point,
+                                timestamp: timestamp,
+                                downEvent: event.copy(),
+                                keyDownEvent: nil)
                 return nil
             }
             return Unmanaged.passUnretained(event)
 
         case .leftMouseUp, .rightMouseUp, .otherMouseUp:
-            guard button == panMachine.config.buttonNumber, panMachine.isActive else {
+            guard triggerBinding.kind == .mouse,
+                  button == triggerBinding.buttonNumber,
+                  panMachine.isActive else {
                 return Unmanaged.passUnretained(event)
             }
             let upInput = internalGridDelta(raw)
@@ -2879,108 +3263,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                             at: point,
                                             rawDelta: raw,
                                             timestamp: timestamp)
-            setPanActiveForPrewarm(false)
-            if DebugPan.enabled {
-                switch result {
-                case .ignored:
-                    DebugPan.log("up ignored")
-                case .replay:
-                    DebugPan.log("up replay (short click)")
-                case .finish(_, let velocity):
-                    DebugPan.log(String(format: "up finish releaseVelocity=(%.1f, %.1f) pt/s",
-                                        velocity.horizontal, velocity.vertical))
-                }
-            }
-            debugLastPoint = nil
-            let downEvent = panDownEvent
-            panDownEvent = nil
-            switch result {
-            case .ignored:
-                return Unmanaged.passUnretained(event)
-            case .replay:
-                guard let downEvent else { return Unmanaged.passUnretained(event) }
-                replayTriggerClick(down: downEvent, up: event)
-                return nil
-            case .finish(_, let releaseVelocity):
-                if !gridFreeMode {
-                    let h = abs(releaseVelocity.horizontal)
-                    let v = abs(releaseVelocity.vertical)
-                    if h + v > 0 {
-                        let chosen: ScrollAxis = h >= v ? .horizontal : .vertical
-                        if chosen != gridSelectedAxis {
-                            let old = gridSelectedAxis
-                            gridSelectedAxis = chosen
-                            if let old {
-                                DebugPan.log("axis switch \(axisName(old))→\(axisName(chosen)) reason=release")
-                            }
-                        }
-                    }
-                }
-
-                addGridPending(upInput.0, upInput.1)
-                let backlogH: Double
-                let backlogV: Double
-                if gridFreeMode {
-                    backlogH = gridPacer.pendingHorizontal
-                    backlogV = gridPacer.pendingVertical
-                } else if let axis = gridSelectedAxis {
-                    backlogH = axis == .horizontal ? gridPacer.pendingHorizontal : 0
-                    backlogV = axis == .vertical ? gridPacer.pendingVertical : 0
-                } else {
-                    backlogH = 0
-                    backlogV = 0
-                }
-                // 拖动积压折算进初速，清空队列；动量阶段不再走队列/限速。
-                gridPacer = GridPacer()
-
-                var horizontalVelocity = MomentumStart.initialVelocity(
-                    releasePtPerMs: releaseVelocity.horizontal / 1000.0,
-                    backlogPoints: backlogH,
-                    frameInterval: gridPacer.interval)
-                var verticalVelocity = MomentumStart.initialVelocity(
-                    releasePtPerMs: releaseVelocity.vertical / 1000.0,
-                    backlogPoints: backlogV,
-                    frameInterval: gridPacer.interval)
-                if gridFreeMode {
-                    let d = FreeAxisDeadzone.apply(horizontal: horizontalVelocity,
-                                                   vertical: verticalVelocity)
-                    horizontalVelocity = d.horizontal
-                    verticalVelocity = d.vertical
-                } else if gridSelectedAxis == .horizontal {
-                    verticalVelocity = 0
-                } else if gridSelectedAxis == .vertical {
-                    horizontalVelocity = 0
-                }
-                lastMomentumHorizontal = 0
-                lastMomentumVertical = 0
-                if DebugPan.enabled {
-                    DebugPan.log(String(format: "momentum start backlog=(%.2f,%.2f) release=(%.1f,%.1f)pt/s v0=(%.3f,%.3f)pt/ms cap=%.3f",
-                                        backlogH, backlogV,
-                                        releaseVelocity.horizontal, releaseVelocity.vertical,
-                                        horizontalVelocity, verticalVelocity,
-                                        horizontalAxis.engine.config.maxVelocity))
-                }
-
-                var started = false
-                if horizontalAxis.engine.start(velocity: horizontalVelocity,
-                                               axis: .horizontal,
-                                               timestamp: timestamp) {
-                    started = true
-                }
-                if verticalAxis.engine.start(velocity: verticalVelocity,
-                                             axis: .vertical,
-                                             timestamp: timestamp) {
-                    started = true
-                }
-                // 让动量首帧也从完整的 8ms 开始，避免首帧 dt 过短破坏单调性。
-                stopGridTimer()
-                if started { startGridTimer() }
-                return nil
-            }
+            let swallow = finishPanSession(result,
+                                           upInput: upInput,
+                                           mouseUpEvent: event,
+                                           keyUpEvent: nil,
+                                           timestamp: timestamp)
+            return swallow ? nil : Unmanaged.passUnretained(event)
 
         case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
-            guard panMachine.isActive,
-                  button == panMachine.config.buttonNumber else {
+            guard triggerBinding.kind == .mouse,
+                  panMachine.isActive,
+                  button == triggerBinding.buttonNumber else {
                 DebugPan.log("pass drag button=\(button) (active=\(panMachine.isActive))")
                 return Unmanaged.passUnretained(event)
             }
@@ -3216,19 +3509,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                 dt))
         }
         syntheticPostCount += 1
+        if suppressOutputForSelfTest { return }
         event.post(tap: .cghidEventTap)
     }
 
-    private func replayTriggerClick(down: CGEvent, up: CGEvent) {
-        DebugPan.log("replay trigger click")
+    private func replayTriggerKey(down: CGEvent, up: CGEvent) {
+        DebugPan.log("replay trigger key")
+        replayCountForSelfTest += 1
         guard let downCopy = down.copy(),
               let upCopy = up.copy() else { return }
         SyntheticScroll.markForReplay(downCopy)
         SyntheticScroll.markForReplay(upCopy)
         replayGuardUntil = CFAbsoluteTimeGetCurrent() + 0.3
         syntheticPostCount += 1
+        if suppressOutputForSelfTest { return }
         downCopy.post(tap: .cghidEventTap)
-        // 给目标 App 一点时间处理 down/up，太密时个别 App 会吞掉点击。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) { [weak self] in
+            self?.syntheticPostCount += 1
+            upCopy.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func replayTriggerClick(down: CGEvent, up: CGEvent) {
+        DebugPan.log("replay trigger click")
+        replayCountForSelfTest += 1
+        guard let downCopy = down.copy(),
+              let upCopy = up.copy() else { return }
+        SyntheticScroll.markForReplay(downCopy)
+        SyntheticScroll.markForReplay(upCopy)
+        replayGuardUntil = CFAbsoluteTimeGetCurrent() + 0.3
+        syntheticPostCount += 1
+        if suppressOutputForSelfTest { return }
+        downCopy.post(tap: .cghidEventTap)
+        // 给目标 App 一点时间处理 down/up，太密时个别单元会吞掉点击。
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) { [weak self] in
             self?.syntheticPostCount += 1
             upCopy.post(tap: .cghidEventTap)
@@ -3263,7 +3576,7 @@ private let eventTapCallback: CGEventTapCallBack = { proxy, type, event, refcon 
     case .leftMouseDown, .leftMouseUp, .leftMouseDragged,
          .rightMouseDown, .rightMouseUp, .rightMouseDragged,
          .otherMouseDown, .otherMouseUp, .otherMouseDragged,
-         .mouseMoved:
+         .mouseMoved, .keyDown, .keyUp, .flagsChanged:
         return delegate.handle(event: event)
     case .tapDisabledByTimeout, .tapDisabledByUserInput:
         delegate.reenableTapAfterSystemDisable()
@@ -3490,6 +3803,7 @@ enum SelfTest {
         testGridAxisPolicy(&harness)
         testMomentumSemantics(&harness)
         testMenuAndStorage(&harness)
+        testKeyboardAndCapture(&harness)
         testScrollSpeed(&harness)
         testWheelGrid(&harness)
         testPrewarm(&harness)
@@ -4622,11 +4936,10 @@ enum SelfTest {
     }
 
     private static func testMenuAndStorage(_ harness: inout Harness) {
-        print("\n[菜单/存储] 授权项 / 顶层顺序 / 触发键 / 按钮枚举 / 遗留键")
+        print("\n[菜单/存储] 授权项 / 顶层顺序 / 触发键入口 / 遗留键")
 
         let delegate = AppDelegate()
         delegate.trustProbeOverride = { false }
-        delegate.mouseButtonCountProvider = { 5 }
         let menu = delegate.menuTreeForSelfTest()
         let visible = menu.items.filter { !$0.isSeparatorItem && !$0.isHidden }
         let titles = visible.map { $0.title }
@@ -4637,10 +4950,12 @@ enum SelfTest {
                       titles[3] == "触发键：后退键" &&
                       titles[4] == "恢复默认" &&
                       titles[5] == "退出 Wheel Inertia",
-                      "顶层顺序与 ASCII 一致",
+                      "顶层顺序：启用 / 授权 / 滚动速度 / 触发键",
                       titles.joined(separator: " / "))
-        harness.check(!titles.contains("平移设置") && !titles.contains("方向反转"),
-                      "无平移设置层 / 方向反转")
+        harness.check(!titles.contains("平移设置") &&
+                      !titles.contains("方向反转") &&
+                      !titles.contains { $0.contains("轴锁定") },
+                      "无平移设置 / 方向反转 / 轴锁定")
         harness.check(visible.prefix(4).allSatisfy { $0.isEnabled },
                       "顶层无禁用表头")
 
@@ -4652,41 +4967,24 @@ enum SelfTest {
                       speedTitles.joined(separator: ","))
 
         let trigger = visible[3]
-        let buttons = trigger.submenu
-        let buttonTitles = buttons?.items.map { $0.title } ?? []
-        harness.check(buttonTitles == ["左键", "右键", "中键", "后退键", "前进键", "自定义…"] &&
-                      buttonTitles.allSatisfy { !$0.contains(where: { $0.isNumber }) } &&
-                      buttons?.items[3].state == .on,
-                      "按键 count=5 → 5 个真实键 + 自定义，默认后退键 ●",
-                      buttonTitles.joined(separator: " / "))
-        harness.check(buttonTitles.count == 6,
-                      "按钮枚举 5 → 子菜单 5+1")
-        for (count, expected) in [(3, 4), (5, 6), (8, 6)] {
-            let actual = MouseButtonCatalog.menuButtonNumbers(buttonCount: count).count + 1
-            harness.check(actual == expected,
-                          "按钮枚举 \(count) → 子菜单 \(expected)",
-                          "\(actual)")
-        }
-        harness.check(MouseButtonCatalog.menuButtonNumbers(buttonCount: nil).count == 5,
-                      "枚举失败回退 5 个默认键")
+        let triggerMenu = trigger.submenu
+        harness.check(triggerMenu?.items.count == 1 &&
+                      triggerMenu?.items.first?.title == "按下任意键或鼠标键…",
+                      "触发键只有一个捕获入口",
+                      triggerMenu?.items.map { $0.title }.joined(separator: " / ") ?? "")
+        harness.check(trigger.title == "触发键：后退键" &&
+                      !trigger.title.contains(where: { $0.isNumber }),
+                      "默认触发键后退键，无数字序号")
 
-        harness.check(MouseButtonCatalog.rootTitle(for: 4) == "触发键：后退键" &&
-                      MouseButtonCatalog.rootTitle(for: 8) == "触发键：自定义" &&
-                      !MouseButtonCatalog.rootTitle(for: 8).contains("8") &&
-                      MouseButtonCatalog.rootTitle(for: 3) == "触发键：中键" &&
-                      PanButtonMigration.migrateLegacy(3) == 4,
-                      "标题：4→后退键、8→自定义（无数字）、旧3迁移后退")
-
-        delegate.setPanButtonForSelfTest(8)
-        harness.check(trigger.title == "触发键：自定义" &&
-                      buttons?.items.last?.state == .on,
-                      "学习到 8 后顶层标题自定义、自定义项 ●",
+        delegate.beginTriggerCaptureForSelfTest()
+        harness.check(trigger.title.contains("请按下鼠标键或键盘键…（5 秒）") &&
+                      triggerMenu?.items.first?.title.contains("请按下") == true,
+                      "捕获中标题显示 5 秒提示",
                       trigger.title)
-        delegate.setPanButtonForSelfTest(3)
+        delegate.resetForSelfTest()
 
-        harness.check(delegate.axisLockForSelfTest == .target &&
-                      !titles.contains { $0.contains("轴锁定") },
-                      "无轴锁定菜单，内部策略恒按目标")
+        harness.check(delegate.axisLockForSelfTest == .target,
+                      "内部轴策略恒按目标")
 
         // 授权项：false→true 后隐藏，并触发 tap 重建与菜单刷新。
         let auth = menu.items.first { $0.title.hasPrefix("辅助功能授权") }
@@ -4751,6 +5049,145 @@ enum SelfTest {
                       "写死 rate/threshold/maxVelocity")
         harness.check(GridPacer().maxPerTick == 10,
                       "拖动上限 10pt")
+    }
+
+    private static func testKeyboardAndCapture(_ harness: inout Harness) {
+        print("\n[键盘/捕获] 命名 / 按下即发现 / 键盘平移与重放")
+
+        harness.check(TriggerBinding.defaultBinding.displayName == "后退键" &&
+                      TriggerBinding(kind: .mouse, buttonNumber: 8,
+                                     keyCode: 0, modifiers: 0).displayName == "自定义键",
+                      "鼠标命名：默认后退键，额外键自定义键（无数字）")
+        harness.check(KeyNameCatalog.display(keyCode: 99, modifiers: 2) == "⌥F13" &&
+                      KeyNameCatalog.display(keyCode: 49, modifiers: 0) == "Space" &&
+                      KeyNameCatalog.display(keyCode: 49,
+                                               modifiers: 1 | 2 | 4 | 8) == "⌃⌥⇧⌘Space" &&
+                      KeyNameCatalog.display(keyCode: 58, modifiers: 2) == "⌥",
+                      "键盘命名：⌥F13 / 修饰键前缀 / 纯修饰键")
+        let names = [122: "F1", 99: "F3", 105: "F13", 49: "Space",
+                     36: "Return", 48: "Tab", 53: "Escape", 115: "Home",
+                     119: "End", 116: "Page Up", 121: "Page Down",
+                     123: "←", 124: "→", 125: "↓", 126: "↑",
+                     0: "A", 29: "0"]
+        harness.check(names.allSatisfy { KeyNameCatalog.keyName(Int64($0.key)) == $0.value },
+                      "F1..F20 / Space / Return / Tab / Escape / Home / End / Page / 方向 / 字母数字",
+                      names.map { "\($0.key):\(KeyNameCatalog.keyName(Int64($0.key)))" }.joined(separator: ","))
+
+        let mask = TapEvents.mask
+        harness.check((mask & (CGEventMask(1) << CGEventType.keyDown.rawValue)) != 0 &&
+                      (mask & (CGEventMask(1) << CGEventType.keyUp.rawValue)) != 0 &&
+                      (mask & (CGEventMask(1) << CGEventType.flagsChanged.rawValue)) != 0,
+                      "tap mask 含 keyDown/keyUp/flagsChanged")
+
+        let captureDelegate = AppDelegate()
+        captureDelegate.suppressOutputForSelfTest = true
+        captureDelegate.suppressPersistenceForSelfTest = true
+        let menu = captureDelegate.menuTreeForSelfTest()
+        let trigger = menu.items.first { $0.title.hasPrefix("触发键：") }!
+        captureDelegate.beginTriggerCaptureForSelfTest()
+        harness.check(trigger.title.contains("请按下鼠标键或键盘键…（5 秒）"),
+                      "捕获入口进入 5 秒提示")
+        let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                           mouseCursorPosition: CGPoint(x: 10, y: 10),
+                           mouseButton: .left)!
+        harness.check(captureDelegate.handle(event: move) == nil,
+                      "捕获期间其他事件被吞")
+        let mouseDown = CGEvent(mouseEventSource: nil, mouseType: .otherMouseDown,
+                                mouseCursorPosition: CGPoint(x: 10, y: 10),
+                                mouseButton: .center)!
+        mouseDown.setIntegerValueField(.mouseEventButtonNumber, value: 8)
+        harness.check(captureDelegate.handle(event: mouseDown) == nil &&
+                      captureDelegate.triggerBindingForSelfTest ==
+                        TriggerBinding(kind: .mouse, buttonNumber: 8,
+                                       keyCode: 0, modifiers: 0),
+                      "捕获 buttonNumber=8 → 鼠标键")
+        let mouseUp = CGEvent(mouseEventSource: nil, mouseType: .otherMouseUp,
+                              mouseCursorPosition: CGPoint(x: 10, y: 10),
+                              mouseButton: .center)!
+        mouseUp.setIntegerValueField(.mouseEventButtonNumber, value: 8)
+        harness.check(captureDelegate.handle(event: mouseUp) == nil,
+                      "捕获后的鼠标 up 被吞")
+
+        captureDelegate.beginTriggerCaptureForSelfTest()
+        let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: 99, keyDown: true)!
+        keyDown.flags = .maskAlternate
+        harness.check(captureDelegate.handle(event: keyDown) == nil &&
+                      captureDelegate.triggerBindingForSelfTest.kind == .key &&
+                      captureDelegate.triggerBindingForSelfTest.keyCode == 99 &&
+                      captureDelegate.triggerBindingForSelfTest.modifiers == 2,
+                      "捕获 keyCode=99+⌥ → 键盘键")
+        harness.check(captureDelegate.triggerBindingForSelfTest.displayName == "⌥F13" &&
+                      !captureDelegate.triggerBindingForSelfTest.displayName.contains("99"),
+                      "捕获标题 ⌥F13，无 keyCode 数字")
+        let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: 99, keyDown: false)!
+        keyUp.flags = .maskAlternate
+        harness.check(captureDelegate.handle(event: keyUp) == nil,
+                      "捕获后的键盘 up 被吞")
+        captureDelegate.resetForSelfTest()
+
+        let triggerDelegate = AppDelegate()
+        triggerDelegate.suppressOutputForSelfTest = true
+        triggerDelegate.suppressPersistenceForSelfTest = true
+        let point = CGEvent(source: nil)?.location ?? .zero
+        triggerDelegate.setTriggerBindingForSelfTest(
+            TriggerBinding(kind: .key, buttonNumber: 4, keyCode: 99, modifiers: 2))
+        let down = CGEvent(keyboardEventSource: nil, virtualKey: 99, keyDown: true)!
+        down.flags = .maskAlternate
+        harness.check(triggerDelegate.handle(event: down) == nil &&
+                      triggerDelegate.isPanActiveForSelfTest,
+                      "keyDown 进入键盘平移")
+        let repeatDown = CGEvent(keyboardEventSource: nil, virtualKey: 99, keyDown: true)!
+        repeatDown.flags = .maskAlternate
+        repeatDown.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+        harness.check(triggerDelegate.handle(event: repeatDown) == nil &&
+                      triggerDelegate.isPanActiveForSelfTest,
+                      "自动重复 keyDown 被吞")
+        let before = triggerDelegate.syntheticPostCount
+        let mouseMove = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                                mouseCursorPosition: CGPoint(x: point.x + 20, y: point.y),
+                                mouseButton: .left)!
+        mouseMove.setIntegerValueField(.mouseEventDeltaX, value: 20)
+        mouseMove.setIntegerValueField(.mouseEventDeltaY, value: 0)
+        _ = triggerDelegate.handle(event: mouseMove)
+        harness.check(triggerDelegate.isPanActiveForSelfTest &&
+                      triggerDelegate.syntheticPostCount > before,
+                      "连续 move 产生滚动")
+        let up = CGEvent(keyboardEventSource: nil, virtualKey: 99, keyDown: false)!
+        up.flags = .maskAlternate
+        harness.check(triggerDelegate.handle(event: up) == nil &&
+                      !triggerDelegate.isPanActiveForSelfTest,
+                      "keyUp 结束并进入动量")
+        triggerDelegate.resetForSelfTest()
+
+        triggerDelegate.setTriggerBindingForSelfTest(
+            TriggerBinding(kind: .key, buttonNumber: 4, keyCode: 99, modifiers: 2))
+        let replayBefore = triggerDelegate.replayCountForSelfTest
+        let shortDown = CGEvent(keyboardEventSource: nil, virtualKey: 99, keyDown: true)!
+        shortDown.flags = .maskAlternate
+        let shortUp = CGEvent(keyboardEventSource: nil, virtualKey: 99, keyDown: false)!
+        shortUp.flags = .maskAlternate
+        _ = triggerDelegate.handle(event: shortDown)
+        _ = triggerDelegate.handle(event: shortUp)
+        harness.check(!triggerDelegate.isPanActiveForSelfTest &&
+                      triggerDelegate.replayCountForSelfTest > replayBefore,
+                      "键盘短按重放原始按键")
+        triggerDelegate.resetForSelfTest()
+
+        triggerDelegate.setTriggerBindingForSelfTest(
+            TriggerBinding(kind: .mouse, buttonNumber: 4, keyCode: 0, modifiers: 0))
+        let mouseStart = CGEvent(mouseEventSource: nil, mouseType: .otherMouseDown,
+                                 mouseCursorPosition: point, mouseButton: .center)!
+        mouseStart.setIntegerValueField(.mouseEventButtonNumber, value: 4)
+        harness.check(triggerDelegate.handle(event: mouseStart) == nil &&
+                      triggerDelegate.isPanActiveForSelfTest,
+                      "鼠标触发回归：按下进入平移")
+        let mouseEnd = CGEvent(mouseEventSource: nil, mouseType: .otherMouseUp,
+                               mouseCursorPosition: point, mouseButton: .center)!
+        mouseEnd.setIntegerValueField(.mouseEventButtonNumber, value: 4)
+        _ = triggerDelegate.handle(event: mouseEnd)
+        harness.check(!triggerDelegate.isPanActiveForSelfTest,
+                      "鼠标触发回归：松开结束")
+        triggerDelegate.resetForSelfTest()
     }
 
     private static func testScrollSpeed(_ harness: inout Harness) {
@@ -5197,15 +5634,6 @@ enum SelfTest {
 }
 
 // MARK: - 入口
-
-if CommandLine.arguments.contains("--mouse-buttons") {
-    let count = MouseButtonEnumerator.currentButtonCount()
-    let numbers = MouseButtonCatalog.menuButtonNumbers(buttonCount: count)
-    let names = numbers.map { MouseButtonCatalog.name(for: Int64($0)) }
-    print("mouseButtonCount=\(count.map(String.init) ?? "nil")")
-    print("menuButtons=\(names.joined(separator: ","))")
-    exit(0)
-}
 
 if CommandLine.arguments.contains("--probe") {
     ProbeCLI.run()

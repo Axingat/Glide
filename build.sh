@@ -23,7 +23,6 @@ xcrun swiftc \
   -framework AppKit \
   -framework ApplicationServices \
   -framework CoreGraphics \
-  -framework IOKit \
   WheelInertia.swift \
   -o "${BIN}"
 chmod +x "${BIN}"
