@@ -54,22 +54,18 @@ enum SystemSettings {
 /// 速度单位 pt/ms；decelerationRate 是每毫秒速度保留比例。
 struct InertiaConfig {
     var decelerationRate: Double   // 0.998 标准 / 0.990 快速，单位 1/ms
-    var sensitivity: Double        // 每个滚轮格注入多少 pt/ms
     var maxVelocity: Double        // pt/ms 上限
     var stopThreshold: Double      // pt/ms 停止阈值
 
     static let standardRate = 0.998
     static let fastRate = 0.990
-    static let sensitivityRange = 0.05...2.0
     static let maxVelocityRange = 1.0...20.0
     static let stopThresholdRange = 0.001...0.05
 
     init(decelerationRate: Double = Self.standardRate,
-         sensitivity: Double = 0.5,
          maxVelocity: Double = 8.0,
          stopThreshold: Double = 0.005) {
         self.decelerationRate = decelerationRate
-        self.sensitivity = sensitivity
         self.maxVelocity = maxVelocity
         self.stopThreshold = stopThreshold
     }
@@ -78,8 +74,6 @@ struct InertiaConfig {
     func sanitized() -> InertiaConfig {
         var c = self
         c.decelerationRate = min(max(c.decelerationRate, 0.98), 0.9999)
-        c.sensitivity = min(max(c.sensitivity, Self.sensitivityRange.lowerBound),
-                            Self.sensitivityRange.upperBound)
         c.maxVelocity = min(max(c.maxVelocity, Self.maxVelocityRange.lowerBound),
                             Self.maxVelocityRange.upperBound)
         c.stopThreshold = min(max(c.stopThreshold, Self.stopThresholdRange.lowerBound),
@@ -106,13 +100,6 @@ struct InertiaFrame {
 /// 物理：v 单位 pt/ms，v(t) = v0 * rate^t；位移用指数积分闭式：
 /// Δ = v * (rate^dt - 1) / ln(rate)。
 struct InertiaEngine {
-    enum PhysicalOutcome {
-        case ignored
-        case started
-        case continued
-        case restarted   // 原来有惯性，但方向变了或切轴：需要先发 ended
-    }
-
     var config: InertiaConfig
     private(set) var velocity: Double = 0      // pt/ms
     private(set) var active = false
@@ -122,32 +109,6 @@ struct InertiaEngine {
 
     init(config: InertiaConfig) {
         self.config = config.sanitized()
-    }
-
-    /// 物理滚轮事件：每格注入速度冲量；同向累加，反向直接接管。
-    mutating func physical(deltaUnits: Double, timestamp: TimeInterval) -> PhysicalOutcome {
-        guard deltaUnits.isFinite, deltaUnits != 0 else { return .ignored }
-
-        let impulse = deltaUnits * config.sensitivity
-        let newDirection: Double = impulse > 0 ? 1 : -1
-        let oldDirection: Double = velocity > 0 ? 1 : (velocity < 0 ? -1 : 0)
-        let wasActive = active
-        let axisMismatch = wasActive && axis != .vertical
-        let reversed = wasActive && oldDirection != 0 && oldDirection != newDirection
-
-        let outcome: PhysicalOutcome
-        if wasActive && !axisMismatch && !reversed {
-            velocity = clamp(velocity + impulse)
-            outcome = .continued
-        } else {
-            velocity = clamp(impulse)
-            axis = .vertical
-            frameIndex = 0
-            outcome = wasActive ? .restarted : .started
-        }
-        lastStepTime = timestamp
-        active = abs(velocity) >= config.stopThreshold
-        return outcome
     }
 
     /// 用外部速度直接启动惯性（用于侧键平移松手时接尾巴）。
@@ -226,15 +187,6 @@ struct InertiaEngine {
         min(max(value, -config.maxVelocity), config.maxVelocity)
     }
 
-    /// 物理鼠标事件 delta → 统一的「滚轮格」量级。
-    /// 非连续事件优先用行增量；像素/定点字段只作兜底。
-    static func wheelUnits(lineDelta: Int64, pointDelta: Int64, fixedDelta: Double) -> Double {
-        if lineDelta != 0 { return Double(lineDelta) }
-        if pointDelta != 0 { return Double(pointDelta) / 10.0 }
-        if abs(fixedDelta) > 0.0001 { return fixedDelta }
-        return 0
-    }
-
     /// 解析式总滑行距离（到停止阈值）与时长，供自检/文档核对。
     static func analyticStopDistance(v0: Double, config: InertiaConfig) -> Double {
         let sign: Double = v0 >= 0 ? 1 : -1
@@ -254,7 +206,7 @@ struct InertiaEngine {
 /// 自然滚动 true：右拖 → 内部负（axis2 正 = 向左滚），上拖 → 内部负（axis1 负 = 向下滚）。
 struct PanConfig {
     var enabled: Bool
-    var backButtonNumber: Int64
+    var buttonNumber: Int64
     var sensitivity: Double          // 鼠标移动 1 点 → 两轴各滚动多少点
     var invert: Bool                 // 菜单「平移方向反转」，覆盖两轴
     var naturalScrolling: Bool       // 手势开始时读取的系统设置
@@ -268,7 +220,7 @@ struct PanConfig {
     static let defaultNaturalScrolling = true
 
     init(enabled: Bool = true,
-         backButtonNumber: Int64 = 3,
+         buttonNumber: Int64 = PanButtonMigration.defaultButton,
          sensitivity: Double = 1.25,
          invert: Bool = PanConfig.defaultInvert,
          naturalScrolling: Bool = PanConfig.defaultNaturalScrolling,
@@ -277,7 +229,7 @@ struct PanConfig {
          velocityWindow: TimeInterval = 0.08,
          maxVelocity: Double = 8000.0) {
         self.enabled = enabled
-        self.backButtonNumber = backButtonNumber
+        self.buttonNumber = buttonNumber
         self.sensitivity = sensitivity
         self.invert = invert
         self.naturalScrolling = naturalScrolling
@@ -289,7 +241,7 @@ struct PanConfig {
 
     func sanitized() -> PanConfig {
         var c = self
-        c.backButtonNumber = max(1, c.backButtonNumber)
+        c.buttonNumber = PanButtonMigration.clamp(c.buttonNumber)
         c.sensitivity = min(max(c.sensitivity, Self.sensitivityRange.lowerBound),
                             Self.sensitivityRange.upperBound)
         c.clickDistanceThreshold = max(0.5, c.clickDistanceThreshold)
@@ -318,6 +270,67 @@ struct PanVelocity: Equatable {
     var horizontal: Double
     var vertical: Double
     static let zero = PanVelocity(horizontal: 0, vertical: 0)
+}
+
+/// 平移按键配置的迁移与范围校验。
+enum PanButtonMigration {
+    static let defaultButton: Int64 = 3
+    static let validRange: ClosedRange<Int64> = 0...31
+
+    struct Result: Equatable {
+        let button: Int64
+        let needsWrite: Bool
+    }
+
+    /// 新键优先；没有新键时沿用旧的 backButtonNumber；都没有则默认后退键。
+    static func resolve(storedPan: Int64?, legacyBack: Int64?) -> Result {
+        if let storedPan {
+            return Result(button: clamp(storedPan), needsWrite: false)
+        }
+        if let legacyBack {
+            return Result(button: clamp(legacyBack), needsWrite: true)
+        }
+        return Result(button: defaultButton, needsWrite: false)
+    }
+
+    static func clamp(_ button: Int64) -> Int64 {
+        min(max(button, validRange.lowerBound), validRange.upperBound)
+    }
+}
+
+/// 学习/捕获按键：只在按下时记录一次，并吞掉这次点击的 up/drag。
+struct ButtonCapture {
+    private(set) var isCapturing = false
+    private(set) var awaitingUp: Int64?
+
+    mutating func begin() {
+        isCapturing = true
+        awaitingUp = nil
+    }
+
+    mutating func offerDown(button: Int64) -> Bool {
+        guard isCapturing, PanButtonMigration.validRange.contains(button) else {
+            return false
+        }
+        isCapturing = false
+        awaitingUp = button
+        return true
+    }
+
+    mutating func offerUp(button: Int64) -> Bool {
+        guard awaitingUp == button else { return false }
+        awaitingUp = nil
+        return true
+    }
+
+    func shouldSwallowDrag(button: Int64) -> Bool {
+        awaitingUp == button
+    }
+
+    mutating func cancel() {
+        isCapturing = false
+        awaitingUp = nil
+    }
 }
 
 struct PanMachine {
@@ -356,7 +369,7 @@ struct PanMachine {
     mutating func mouseDown(button: Int64,
                             at point: CGPoint,
                             timestamp: TimeInterval) -> DownResult {
-        guard config.enabled, button == config.backButtonNumber else { return .ignored }
+        guard config.enabled, button == config.buttonNumber else { return .ignored }
         isActive = true
         maxMovement = 0
         hasBegunHorizontal = false
@@ -386,7 +399,7 @@ struct PanMachine {
     mutating func mouseUp(button: Int64,
                           at point: CGPoint,
                           timestamp: TimeInterval) -> UpResult {
-        guard isActive, config.enabled, button == config.backButtonNumber else {
+        guard isActive, config.enabled, button == config.buttonNumber else {
             return .ignored
         }
 
@@ -597,7 +610,7 @@ enum SyntheticScroll {
         return event
     }
 
-    /// 给重放的后退点击打标记，避免被自己的 tap 再当成侧键按下。
+    /// 给重放的触发键点击打标记，避免被自己的 tap 再当成触发键按下。
     static func markForReplay(_ event: CGEvent) {
         mark(event)
     }
@@ -615,18 +628,33 @@ enum SyntheticScroll {
     }
 }
 
+/// 事件 tap 的 mask。滚轮完全不在 mask 内：不做任何滚轮处理。
+enum TapEvents {
+    private static func bit(_ type: CGEventType) -> CGEventMask {
+        CGEventMask(1) << type.rawValue
+    }
+
+    static let mask: CGEventMask =
+        bit(.leftMouseDown) | bit(.leftMouseUp) | bit(.leftMouseDragged) |
+        bit(.rightMouseDown) | bit(.rightMouseUp) | bit(.rightMouseDragged) |
+        bit(.otherMouseDown) | bit(.otherMouseUp) | bit(.otherMouseDragged) |
+        bit(.mouseMoved)
+
+    static let includesScrollWheel: Bool = (mask & bit(.scrollWheel)) != 0
+}
+
 // MARK: - 菜单栏 App
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private enum Key {
         static let enabled = "enabled"
         static let rate = "decelerationRate"
-        static let sensitivity = "wheelSensitivity"
         static let maxVelocity = "maxVelocity"
         static let stopSpeed = "stopSpeed"          // pt/s，便于人读
         static let panSensitivity = "panSensitivity"
         static let panInvert = "panDirectionInvert"
-        static let backButton = "backButtonNumber"
+        static let panButton = "panButtonNumber"
+        static let legacyBackButton = "backButtonNumber"
     }
 
     private struct AxisRuntime {
@@ -643,11 +671,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         (InertiaConfig.standardRate, "标准（0.998 /ms）"),
         (InertiaConfig.fastRate, "快速（0.990 /ms）"),
     ]
-    private static let sensitivityChoices: [Double] = [0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0]
     private static let maxVelocityChoices: [Double] = [2, 4, 6, 8, 12, 16]
     private static let stopSpeedChoices: [Double] = [1, 3, 5, 10, 20, 50]   // pt/s
     private static let panSensitivityChoices: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0]
-    private static let backButtonChoices: [Int64] = [3, 4, 8]
 
     private let defaults = UserDefaults.standard
     private var verticalAxis = AxisRuntime(config: InertiaConfig())
@@ -656,12 +682,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var enabled = true
     private var decelerationRate = InertiaConfig.standardRate
-    private var wheelSensitivity = 0.5
     private var maxVelocity = 8.0
     private var stopSpeed = 5.0                    // pt/s
     private var panSensitivity = 1.25
     private var panInvert = PanConfig.defaultInvert
-    private var backButtonNumber: Int64 = 3
+    private var panButtonNumber: Int64 = PanButtonMigration.defaultButton
 
     private var trusted = false
     private var tap: CFMachPort?
@@ -673,16 +698,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var panVerticalRemainder = 0.0
     private var panDownEvent: CGEvent?
     private var replayGuardUntil: CFAbsoluteTime = 0
+    private var detectedButtons: Set<Int64> = []
+    private var buttonCapture = ButtonCapture()
+    private(set) var syntheticPostCount = 0
 
     private var statusItem: NSStatusItem!
     private var menu: NSMenu!
     private var statusMenuItem: NSMenuItem!
     private var toggleMenuItem: NSMenuItem!
     private var rateMenu: NSMenu!
-    private var sensitivityMenu: NSMenu!
     private var maxVelocityMenu: NSMenu!
     private var thresholdMenu: NSMenu!
-    private var backButtonMenu: NSMenu!
+    private var panButtonMenu: NSMenu!
     private var panSensitivityMenu: NSMenu!
     private var panInvertItem: NSMenuItem!
 
@@ -692,12 +719,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         defaults.register(defaults: [
             Key.enabled: true,
             Key.rate: InertiaConfig.standardRate,
-            Key.sensitivity: 0.5,
             Key.maxVelocity: 8.0,
             Key.stopSpeed: 5.0,
             Key.panSensitivity: 1.25,
             Key.panInvert: PanConfig.defaultInvert,
-            Key.backButton: 3,
         ])
         loadSettings()
         setupStatusItem()
@@ -706,6 +731,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        buttonCapture.cancel()
         cancelPan()
         stopAllInertia()
         destroyTap()
@@ -717,46 +743,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         enabled = defaults.bool(forKey: Key.enabled)
         let config = InertiaConfig(
             decelerationRate: defaults.double(forKey: Key.rate),
-            sensitivity: defaults.double(forKey: Key.sensitivity),
             maxVelocity: defaults.double(forKey: Key.maxVelocity),
             stopThreshold: defaults.double(forKey: Key.stopSpeed) / 1000.0
         ).sanitized()
         decelerationRate = config.decelerationRate
-        wheelSensitivity = config.sensitivity
         maxVelocity = config.maxVelocity
         stopSpeed = config.stopThreshold * 1000.0
         verticalAxis.engine.config = config
         horizontalAxis.engine.config = config
 
+        // 一次性迁移：新键不存在时沿用旧的 backButtonNumber。
+        let storedPan = (defaults.object(forKey: Key.panButton) as? NSNumber)?.int64Value
+        let legacyBack = (defaults.object(forKey: Key.legacyBackButton) as? NSNumber)?.int64Value
+        let resolved = PanButtonMigration.resolve(storedPan: storedPan,
+                                                  legacyBack: legacyBack)
+        panButtonNumber = resolved.button
+        if resolved.needsWrite {
+            defaults.set(Int(panButtonNumber), forKey: Key.panButton)
+        }
+
         panInvert = defaults.bool(forKey: Key.panInvert)
         let pan = PanConfig(
             enabled: enabled,
-            backButtonNumber: Int64(defaults.integer(forKey: Key.backButton)),
+            buttonNumber: panButtonNumber,
             sensitivity: defaults.double(forKey: Key.panSensitivity),
             invert: panInvert,
             naturalScrolling: SystemSettings.isNaturalScrolling()
         ).sanitized()
         panSensitivity = pan.sensitivity
         panInvert = pan.invert
-        backButtonNumber = pan.backButtonNumber
+        panButtonNumber = pan.buttonNumber
         panMachine.config = pan
     }
 
     private func persistSettings() {
         defaults.set(enabled, forKey: Key.enabled)
         defaults.set(decelerationRate, forKey: Key.rate)
-        defaults.set(wheelSensitivity, forKey: Key.sensitivity)
         defaults.set(maxVelocity, forKey: Key.maxVelocity)
         defaults.set(stopSpeed, forKey: Key.stopSpeed)
         defaults.set(panSensitivity, forKey: Key.panSensitivity)
         defaults.set(panInvert, forKey: Key.panInvert)
-        defaults.set(Int(backButtonNumber), forKey: Key.backButton)
+        defaults.set(Int(panButtonNumber), forKey: Key.panButton)
     }
 
     private func applyConfig() {
         let config = InertiaConfig(
             decelerationRate: decelerationRate,
-            sensitivity: wheelSensitivity,
             maxVelocity: maxVelocity,
             stopThreshold: stopSpeed / 1000.0
         ).sanitized()
@@ -764,7 +796,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         horizontalAxis.engine.config = config
         panMachine.config = PanConfig(
             enabled: enabled,
-            backButtonNumber: backButtonNumber,
+            buttonNumber: panButtonNumber,
             sensitivity: panSensitivity,
             invert: panInvert,
             naturalScrolling: SystemSettings.isNaturalScrolling()
@@ -802,12 +834,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(statusMenuItem)
         menu.addItem(.separator())
 
-        toggleMenuItem = NSMenuItem(title: "启用 Wheel Inertia",
+        toggleMenuItem = NSMenuItem(title: "启用侧键平移",
                                     action: #selector(toggleEnabled),
                                     keyEquivalent: "")
         toggleMenuItem.target = self
         menu.addItem(toggleMenuItem)
         menu.addItem(.separator())
+        let inertiaHeader = NSMenuItem(title: "平移惯性（侧键拖动）",
+                                       action: nil,
+                                       keyEquivalent: "")
+        inertiaHeader.isEnabled = false
+        menu.addItem(inertiaHeader)
 
         let rateRoot = NSMenuItem(title: "手感预设", action: nil, keyEquivalent: "")
         rateMenu = NSMenu(title: "手感预设")
@@ -818,16 +855,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         rateRoot.submenu = rateMenu
         menu.addItem(rateRoot)
-
-        let sensitivityRoot = NSMenuItem(title: "灵敏度（每格）", action: nil, keyEquivalent: "")
-        sensitivityMenu = NSMenu(title: "灵敏度")
-        for value in Self.sensitivityChoices {
-            sensitivityMenu.addItem(choice(title: String(format: "%.2f pt/ms / 格", value),
-                                           action: #selector(pickSensitivity(_:)),
-                                           value: value))
-        }
-        sensitivityRoot.submenu = sensitivityMenu
-        menu.addItem(sensitivityRoot)
 
         let maxRoot = NSMenuItem(title: "最大速度", action: nil, keyEquivalent: "")
         maxVelocityMenu = NSMenu(title: "最大速度")
@@ -850,23 +877,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(thresholdRoot)
 
         menu.addItem(.separator())
-        let panHeader = NSMenuItem(title: "侧键平移（按住后退键 + 拖动）",
+        let panHeader = NSMenuItem(title: "侧键平移（按住平移按键 + 拖动）",
                                    action: nil,
                                    keyEquivalent: "")
         panHeader.isEnabled = false
         menu.addItem(panHeader)
 
-        let backRoot = NSMenuItem(title: "后退键 buttonNumber",
-                                  action: nil,
-                                  keyEquivalent: "")
-        backButtonMenu = NSMenu(title: "后退键 buttonNumber")
-        for value in Self.backButtonChoices {
-            backButtonMenu.addItem(intChoice(title: "\(value)",
-                                             action: #selector(pickBackButton(_:)),
-                                             value: value))
-        }
-        backRoot.submenu = backButtonMenu
-        menu.addItem(backRoot)
+        let panButtonRoot = NSMenuItem(title: "平移按键",
+                                       action: nil,
+                                       keyEquivalent: "")
+        panButtonMenu = NSMenu(title: "平移按键")
+        panButtonRoot.submenu = panButtonMenu
+        menu.addItem(panButtonRoot)
+        rebuildPanButtonMenu()
 
         let panSensitivityRoot = NSMenuItem(title: "侧键灵敏度（两轴）",
                                             action: nil,
@@ -940,18 +963,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             statusMenuItem.title = "✅ 辅助功能已授权"
             statusMenuItem.isEnabled = false
             statusMenuItem.action = nil
-            tooltip = "Wheel Inertia — 惯性/横滚已启用"
+            tooltip = "Wheel Inertia — 侧键平移已启用"
         }
 
         toggleMenuItem.state = enabled ? .on : .off
         mark(rateMenu, value: decelerationRate)
-        mark(sensitivityMenu, value: wheelSensitivity)
         mark(maxVelocityMenu, value: maxVelocity)
         mark(thresholdMenu, value: stopSpeed)
         mark(panSensitivityMenu, value: panSensitivity)
-        markInt(backButtonMenu, value: backButtonNumber)
+        markInt(panButtonMenu, value: panButtonNumber)
         panInvertItem.state = panInvert ? .on : .off
-        statusItem.button?.toolTip = tooltip
+        statusItem.button?.toolTip = buttonCapture.isCapturing
+            ? "Wheel Inertia — 正在捕获按键，请按一个鼠标键"
+            : tooltip
     }
 
     private func mark(_ submenu: NSMenu, value: Double) {
@@ -969,7 +993,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        rebuildPanButtonMenu()
         updateMenu()
+    }
+
+    private func rebuildPanButtonMenu() {
+        guard panButtonMenu != nil else { return }
+        panButtonMenu.removeAllItems()
+        var buttons = Set<Int64>([0, 1, 2, 3, 4])
+        buttons.formUnion(detectedButtons)
+        buttons.insert(panButtonNumber)
+        for button in buttons.sorted() {
+            panButtonMenu.addItem(intChoice(title: buttonLabel(button),
+                                            action: #selector(pickPanButton(_:)),
+                                            value: button))
+        }
+        panButtonMenu.addItem(.separator())
+        let learn = NSMenuItem(title: buttonCapture.isCapturing ? "等待按键…" : "学习/捕获按键…",
+                               action: #selector(learnPanButton),
+                               keyEquivalent: "")
+        learn.target = self
+        learn.isEnabled = trusted && tap != nil
+        panButtonMenu.addItem(learn)
+        let warning = NSMenuItem(title: "绑左右键会影响正常点击",
+                                 action: nil,
+                                 keyEquivalent: "")
+        warning.isEnabled = false
+        panButtonMenu.addItem(warning)
+    }
+
+    private func buttonLabel(_ button: Int64) -> String {
+        switch button {
+        case 0: return "左键 (0)"
+        case 1: return "右键 (1)"
+        case 2: return "中键 (2)"
+        case 3: return "后退 (3)"
+        case 4: return "前进 (4)"
+        default: return "其他键 \(button)"
+        }
     }
 
     // MARK: 菜单动作
@@ -981,6 +1042,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if enabled {
             refreshEnvironment(force: true)
         } else {
+            buttonCapture.cancel()
             cancelPan()
             stopAllInertia()
             destroyTap()
@@ -991,14 +1053,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func pickRate(_ sender: NSMenuItem) {
         guard let value = (sender.representedObject as? NSNumber)?.doubleValue else { return }
         decelerationRate = value
-        applyConfig()
-        persistSettings()
-        updateMenu()
-    }
-
-    @objc private func pickSensitivity(_ sender: NSMenuItem) {
-        guard let value = (sender.representedObject as? NSNumber)?.doubleValue else { return }
-        wheelSensitivity = value
         applyConfig()
         persistSettings()
         updateMenu()
@@ -1020,12 +1074,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateMenu()
     }
 
-    @objc private func pickBackButton(_ sender: NSMenuItem) {
+    @objc private func pickPanButton(_ sender: NSMenuItem) {
         guard let value = (sender.representedObject as? NSNumber)?.int64Value else { return }
         cancelPan()
-        backButtonNumber = value
+        buttonCapture.cancel()
+        panButtonNumber = PanButtonMigration.clamp(value)
+        detectedButtons.insert(panButtonNumber)
         applyConfig()
         persistSettings()
+        updateMenu()
+    }
+
+    @objc private func learnPanButton() {
+        buttonCapture.begin()
         updateMenu()
     }
 
@@ -1048,12 +1109,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         cancelPan()
         enabled = true
         decelerationRate = InertiaConfig.standardRate
-        wheelSensitivity = 0.5
         maxVelocity = 8.0
         stopSpeed = 5.0
         panSensitivity = 1.25
         panInvert = PanConfig.defaultInvert
-        backButtonNumber = 3
+        panButtonNumber = PanButtonMigration.defaultButton
         applyConfig()
         persistSettings()
         stopAllInertia()
@@ -1101,12 +1161,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         trusted = nowTrusted
 
         if !trusted {
+            buttonCapture.cancel()
             cancelPan()
             stopAllInertia()
             if tap != nil { destroyTap() }
         } else if enabled {
             if tap == nil { createTap() }
         } else {
+            buttonCapture.cancel()
             cancelPan()
             stopAllInertia()
             if tap != nil { destroyTap() }
@@ -1120,17 +1182,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func createTap() {
         guard tap == nil, trusted, enabled else { return }
 
-        let mask =
-            (CGEventMask(1) << CGEventType.scrollWheel.rawValue) |
-            (CGEventMask(1) << CGEventType.otherMouseDown.rawValue) |
-            (CGEventMask(1) << CGEventType.otherMouseUp.rawValue) |
-            (CGEventMask(1) << CGEventType.otherMouseDragged.rawValue) |
-            (CGEventMask(1) << CGEventType.mouseMoved.rawValue)
         guard let newTap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
             options: .defaultTap,
-            eventsOfInterest: mask,
+            eventsOfInterest: TapEvents.mask,
             callback: eventTapCallback,
             userInfo: Unmanaged.passUnretained(self).toOpaque()
         ) else {
@@ -1160,6 +1216,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func reenableTapAfterSystemDisable() {
         // tap 被系统临时停用期间可能漏掉 up 事件，先收尾，避免侧键状态卡住。
+        buttonCapture.cancel()
         cancelPan()
         stopAllInertia()
         if let tap {
@@ -1179,58 +1236,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func handle(event: CGEvent) -> Unmanaged<CGEvent>? {
-        // 自己合成的事件（含重放的后退点击）：原样放行，绝不二次处理，避免自激循环。
+        // 自己合成的事件（含重放点击）：原样放行，绝不二次处理，避免自激循环。
         if SyntheticScroll.isMine(event) {
             return Unmanaged.passUnretained(event)
         }
 
         switch event.type {
         case .scrollWheel:
-            return handleScroll(event)
-        case .otherMouseDown, .otherMouseUp, .otherMouseDragged, .mouseMoved:
+            // 滚轮平滑/惯性已移除：即使被直接调用也原样放行，零合成。
+            return Unmanaged.passUnretained(event)
+        case .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+             .rightMouseDown, .rightMouseUp, .rightMouseDragged,
+             .otherMouseDown, .otherMouseUp, .otherMouseDragged,
+             .mouseMoved:
             return handleMouse(event)
         default:
             return Unmanaged.passUnretained(event)
         }
     }
 
-    private func handleScroll(_ event: CGEvent) -> Unmanaged<CGEvent>? {
-        guard enabled else { return Unmanaged.passUnretained(event) }
+    private func isMouseDownType(_ type: CGEventType) -> Bool {
+        type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown
+    }
 
-        let isContinuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
-        if isContinuous {
-            // 触控板 / 妙控鼠标等连续事件：立刻停惯性，事件一个字节都不改。
-            stopAllInertia()
-            return Unmanaged.passUnretained(event)
-        }
+    private func isMouseUpType(_ type: CGEventType) -> Bool {
+        type == .leftMouseUp || type == .rightMouseUp || type == .otherMouseUp
+    }
 
-        // 侧键按住期间不抢滚轮手势，避免两个手势叠在一起。
-        guard !panMachine.isActive else { return Unmanaged.passUnretained(event) }
-
-        let units = InertiaEngine.wheelUnits(
-            lineDelta: event.getIntegerValueField(.scrollWheelEventDeltaAxis1),
-            pointDelta: event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1),
-            fixedDelta: event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
-        )
-        guard units != 0 else { return Unmanaged.passUnretained(event) }
-
-        let timestamp = eventTime(event)
-        let wasActive = verticalAxis.engine.active
-        switch verticalAxis.engine.physical(deltaUnits: units, timestamp: timestamp) {
-        case .ignored:
-            break
-        case .restarted:
-            // 垂直轴旧动量先收尾；水平轴独立，不打断。
-            verticalAxis.remainder = 0
-            if wasActive && verticalAxis.momentumBegun {
-                postMomentum(axis: .vertical, deltaPoints: 0, phase: .ended)
-                verticalAxis.momentumBegun = false
-            }
-        case .started, .continued:
-            break
-        }
-        startStepTimer()
-        return Unmanaged.passUnretained(event)
+    private func isMouseDraggedType(_ type: CGEventType) -> Bool {
+        type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged
     }
 
     private func handleMouse(_ event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -1239,20 +1273,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let button = event.getIntegerValueField(.mouseEventButtonNumber)
         let point = event.location
         let timestamp = eventTime(event)
+        let isDown = isMouseDownType(event.type)
+        let isUp = isMouseUpType(event.type)
+        let isDragged = isMouseDraggedType(event.type)
 
         // 重放点击刚发出时，即使系统丢掉标记也强制放行，避免“吞掉→再重放”的死循环。
-        let isButtonEvent = event.type == .otherMouseDown ||
-            event.type == .otherMouseUp ||
-            event.type == .otherMouseDragged
-        if isButtonEvent,
-           button == panMachine.config.backButtonNumber,
+        if (isDown || isUp || isDragged),
+           button == panMachine.config.buttonNumber,
            CFAbsoluteTimeGetCurrent() < replayGuardUntil {
             return Unmanaged.passUnretained(event)
         }
 
+        // 学习/捕获：下一次鼠标按下记录按键，并吞掉这次点击的 up/drag。
+        if isDown, buttonCapture.offerDown(button: button) {
+            panButtonNumber = button
+            detectedButtons.insert(button)
+            cancelPan()
+            stopAllInertia()
+            applyConfig()
+            persistSettings()
+            rebuildPanButtonMenu()
+            updateMenu()
+            return nil
+        }
+        if isUp, buttonCapture.offerUp(button: button) {
+            return nil
+        }
+        if isDragged, buttonCapture.shouldSwallowDrag(button: button) {
+            return nil
+        }
+        if isDown, PanButtonMigration.validRange.contains(button) {
+            detectedButtons.insert(button)
+        }
+
         switch event.type {
-        case .otherMouseDown:
-            guard button == panMachine.config.backButtonNumber else {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            guard button == panMachine.config.buttonNumber else {
                 return Unmanaged.passUnretained(event)
             }
             // 异常情况下（丢过 up、重复 down）先把旧平移收尾。
@@ -1269,8 +1325,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             return Unmanaged.passUnretained(event)
 
-        case .otherMouseUp:
-            guard button == panMachine.config.backButtonNumber, panMachine.isActive else {
+        case .leftMouseUp, .rightMouseUp, .otherMouseUp:
+            guard button == panMachine.config.buttonNumber, panMachine.isActive else {
                 return Unmanaged.passUnretained(event)
             }
             let result = panMachine.mouseUp(button: button,
@@ -1285,7 +1341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return Unmanaged.passUnretained(event)
             case .replay:
                 guard let downEvent else { return Unmanaged.passUnretained(event) }
-                replayBackClick(down: downEvent, up: event)
+                replayTriggerClick(down: downEvent, up: event)
                 return nil
             case .finish(let actions, let releaseVelocity):
                 postPanActions(actions)
@@ -1308,9 +1364,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return nil
             }
 
-        case .otherMouseDragged:
+        case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
             guard panMachine.isActive,
-                  button == panMachine.config.backButtonNumber else {
+                  button == panMachine.config.buttonNumber else {
                 return Unmanaged.passUnretained(event)
             }
             let actions = panMachine.mouseMoved(to: point, timestamp: timestamp)
@@ -1415,19 +1471,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func postMomentum(axis: ScrollAxis,
                               deltaPoints: Int,
                               phase: MomentumPhase) {
-        SyntheticScroll.momentumEvent(axis: axis,
-                                      deltaPoints: deltaPoints,
-                                      phase: phase)?
-            .post(tap: .cghidEventTap)
+        guard let event = SyntheticScroll.momentumEvent(axis: axis,
+                                                        deltaPoints: deltaPoints,
+                                                        phase: phase) else { return }
+        syntheticPostCount += 1
+        event.post(tap: .cghidEventTap)
     }
 
     private func postGesture(axis: ScrollAxis,
                              deltaPoints: Int,
                              phase: GesturePhase) {
-        SyntheticScroll.gestureEvent(axis: axis,
-                                     deltaPoints: deltaPoints,
-                                     phase: phase)?
-            .post(tap: .cghidEventTap)
+        guard let event = SyntheticScroll.gestureEvent(axis: axis,
+                                                       deltaPoints: deltaPoints,
+                                                       phase: phase) else { return }
+        syntheticPostCount += 1
+        event.post(tap: .cghidEventTap)
     }
 
     private func postPanActions(_ actions: [PanMachine.Action]) {
@@ -1446,15 +1504,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func replayBackClick(down: CGEvent, up: CGEvent) {
+    private func replayTriggerClick(down: CGEvent, up: CGEvent) {
         guard let downCopy = down.copy(),
               let upCopy = up.copy() else { return }
         SyntheticScroll.markForReplay(downCopy)
         SyntheticScroll.markForReplay(upCopy)
         replayGuardUntil = CFAbsoluteTimeGetCurrent() + 0.3
+        syntheticPostCount += 1
         downCopy.post(tap: .cghidEventTap)
         // 给目标 App 一点时间处理 down/up，太密时个别 App 会吞掉点击。
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) { [weak self] in
+            self?.syntheticPostCount += 1
             upCopy.post(tap: .cghidEventTap)
         }
     }
@@ -1491,7 +1551,12 @@ private let eventTapCallback: CGEventTapCallBack = { proxy, type, event, refcon 
     let delegate = Unmanaged<AppDelegate>.fromOpaque(refcon).takeUnretainedValue()
 
     switch type {
-    case .scrollWheel, .otherMouseDown, .otherMouseUp, .otherMouseDragged, .mouseMoved:
+    case .scrollWheel:
+        return Unmanaged.passUnretained(event)
+    case .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+         .rightMouseDown, .rightMouseUp, .rightMouseDragged,
+         .otherMouseDown, .otherMouseUp, .otherMouseDragged,
+         .mouseMoved:
         return delegate.handle(event: event)
     case .tapDisabledByTimeout, .tapDisabledByUserInput:
         delegate.reenableTapAfterSystemDisable()
@@ -1588,11 +1653,9 @@ enum SelfTest {
     private static let fastRate = InertiaConfig.fastRate
 
     private static func engine(rate: Double = standardRate,
-                               sensitivity: Double = 0.5,
                                maxVelocity: Double = 8.0,
                                stop: Double = 0.005) -> InertiaEngine {
         InertiaEngine(config: InertiaConfig(decelerationRate: rate,
-                                            sensitivity: sensitivity,
                                             maxVelocity: maxVelocity,
                                             stopThreshold: stop))
     }
@@ -1637,14 +1700,16 @@ enum SelfTest {
         var harness = Harness()
         print("Wheel Inertia self-test")
 
+        testWheelBypass(&harness)
         testFrameRateInvariance(&harness)
         testPhysicsStop(&harness)
-        testImpulseAndReverse(&harness)
         testPresetDecay(&harness)
         testSystemNaturalSetting(&harness)
         testTwoAxisIndependence(&harness)
-        testWheelUnits(&harness)
         testSyntheticEvent(&harness)
+        testPanButtonMigration(&harness)
+        testButtonCapture(&harness)
+        testPanTriggerButtons(&harness)
         testPanNaturalDirections(&harness)
         testPanHorizontalInvertAndSensitivity(&harness)
         testPanPhasesAndRelease(&harness)
@@ -1662,6 +1727,91 @@ enum SelfTest {
             print("自检失败：\(harness.failures) 项失败，\(harness.passed)/\(total) 通过")
         }
         return harness.failures == 0
+    }
+
+    private static func testWheelBypass(_ harness: inout Harness) {
+        print("\n[滚轮] 完全不处理")
+        harness.check(!TapEvents.includesScrollWheel, "tap mask 不含 scrollWheel")
+        let delegate = AppDelegate()
+        let before = delegate.syntheticPostCount
+        for continuous in [0, 1] {
+            guard let source = CGEventSource(stateID: .privateState),
+                  let event = CGEvent(scrollWheelEvent2Source: source,
+                                      units: .line,
+                                      wheelCount: 1,
+                                      wheel1: 1,
+                                      wheel2: 0,
+                                      wheel3: 0) else {
+                harness.check(false, "能创建测试滚轮事件")
+                continue
+            }
+            event.setIntegerValueField(.scrollWheelEventIsContinuous,
+                                       value: Int64(continuous))
+            let result = delegate.handle(event: event)
+            harness.check(result?.toOpaque() == Unmanaged.passUnretained(event).toOpaque(),
+                          "continuous=\(continuous) 原样放行")
+        }
+        harness.check(delegate.syntheticPostCount == before,
+                      "滚轮零合成事件", "\(delegate.syntheticPostCount)")
+    }
+
+    private static func testPanButtonMigration(_ harness: inout Harness) {
+        print("\n[迁移] 平移按键")
+        let legacy = PanButtonMigration.resolve(storedPan: nil, legacyBack: 8)
+        harness.check(legacy.button == 8 && legacy.needsWrite,
+                      "无新键 + 旧 backButtonNumber=8 → 沿用并写新键")
+        let stored = PanButtonMigration.resolve(storedPan: 2, legacyBack: 8)
+        harness.check(stored.button == 2 && !stored.needsWrite,
+                      "新键已存在 → 优先新键，不覆盖")
+        let fresh = PanButtonMigration.resolve(storedPan: nil, legacyBack: nil)
+        harness.check(fresh.button == 3 && !fresh.needsWrite,
+                      "都没有 → 默认后退键 3")
+        let clamped = PanButtonMigration.resolve(storedPan: nil, legacyBack: 40)
+        harness.check(clamped.button == 31 && clamped.needsWrite,
+                      "旧值超出 0–31 → clamp 到 31")
+    }
+
+    private static func testButtonCapture(_ harness: inout Harness) {
+        print("\n[学习] 捕获任意按键")
+        var capture = ButtonCapture()
+        capture.begin()
+        harness.check(capture.isCapturing, "进入捕获")
+        harness.check(capture.offerDown(button: 8), "捕获 buttonNumber=8 的按下")
+        harness.check(capture.awaitingUp == 8, "记录为 8")
+        harness.check(!capture.offerDown(button: 3), "捕获后不再重复捕获")
+        harness.check(capture.offerUp(button: 8), "吞掉 8 的松开")
+        harness.check(capture.awaitingUp == nil, "捕获会话收尾")
+
+        var invalid = ButtonCapture()
+        invalid.begin()
+        harness.check(!invalid.offerDown(button: 32), "32 超出 0–31，不捕获")
+        harness.check(invalid.isCapturing, "非法键后仍在等待")
+        var left = ButtonCapture()
+        left.begin()
+        harness.check(left.offerDown(button: 0) && left.offerUp(button: 0),
+                      "左键 0 也能捕获")
+    }
+
+    private static func testPanTriggerButtons(_ harness: inout Harness) {
+        print("\n[触发键] 2 / 3 / 8")
+        for trigger: Int64 in [2, 3, 8] {
+            var engaged = PanMachine(config: PanConfig(buttonNumber: trigger))
+            harness.check(engaged.mouseDown(button: trigger,
+                                            at: point(100, 100),
+                                            timestamp: 1000) == .engaged,
+                          "触发键 \(trigger) 进入平移")
+            var other = PanMachine(config: PanConfig(buttonNumber: trigger))
+            harness.check(other.mouseDown(button: 4,
+                                          at: point(100, 100),
+                                          timestamp: 1000) == .ignored,
+                          "非触发键 4 不进平移（触发=\(trigger)）")
+        }
+
+        var replay = PanMachine(config: PanConfig(buttonNumber: 8))
+        _ = replay.mouseDown(button: 8, at: point(100, 100), timestamp: 1000)
+        _ = replay.mouseMoved(to: point(101, 100), timestamp: 1000.10)
+        let up = replay.mouseUp(button: 8, at: point(101, 100), timestamp: 1000.15)
+        harness.check(up == .replay, "触发键 8 短按也 replay")
     }
 
     private static func testFrameRateInvariance(_ harness: inout Harness) {
@@ -1711,12 +1861,12 @@ enum SelfTest {
     }
 
     private static func testPhysicsStop(_ harness: inout Harness) {
-        print("\n[2] 单格轨迹 / 单调递减 / 阈值停止")
+        print("\n[2] 惯性轨迹 / 单调递减 / 阈值停止")
         var e = engine()
-        let outcome = e.physical(deltaUnits: 1, timestamp: 0)
-        harness.check(outcome == .started, "单个滚轮格启动惯性")
+        harness.check(e.start(velocity: 0.5, axis: .vertical, timestamp: 0),
+                      "以 0.5 pt/ms 启动惯性")
         let v0 = e.velocity
-        harness.check(abs(v0 - 0.5) < 1e-12, "灵敏度 0.5 → 初速 0.5 pt/ms", "\(v0)")
+        harness.check(abs(v0 - 0.5) < 1e-12, "初速 0.5 pt/ms", "\(v0)")
 
         let dtMs = 1000.0 / 120.0
         let frames = runUntilStop(&e, start: 0, dtMs: dtMs)
@@ -1741,71 +1891,8 @@ enum SelfTest {
         harness.check(!e.active && e.velocity == 0, "停止后 active=false / v=0")
         harness.check(e.step(now: 10) == nil, "停止后不再产出帧")
         harness.check(frames.last?.isFinal == true, "最后一帧标记 final")
-        print(String(format: "     默认一格: v0=%.3f pt/ms, %.1f pt, %.0f ms",
+        print(String(format: "     示例 v0=%.3f pt/ms: %.1f pt, %.0f ms",
                      v0, total, Double(frames.count) * dtMs))
-    }
-
-    private static func testImpulseAndReverse(_ harness: inout Harness) {
-        print("\n[3] 冲量累加 / 反向 / 灵敏度 / 上限")
-        var e = engine()
-        _ = e.physical(deltaUnits: 1, timestamp: 0)
-        let one = e.velocity
-        let second = e.physical(deltaUnits: 1, timestamp: 0.005)
-        let third = e.physical(deltaUnits: 1, timestamp: 0.010)
-        harness.check(second == .continued && third == .continued,
-                      "5ms 内连续同向 = continued")
-        harness.check(abs(e.velocity - 3 * one) < 1e-12,
-                      "连续 3 格 → 初速约 1 格的 3 倍",
-                      "one=\(one) three=\(e.velocity)")
-
-        let reverse = e.physical(deltaUnits: -1, timestamp: 0.015)
-        harness.check(reverse == .restarted && e.velocity < 0, "反向立即换向")
-        harness.check(abs(e.velocity + one) < 1e-12,
-                      "反向只保留新方向冲量", "\(e.velocity)")
-        let reverseFrame = e.step(now: 0.02)
-        harness.check(reverseFrame != nil && reverseFrame!.delta < 0,
-                      "反向后的下一帧位移为负")
-
-        var slow = engine()
-        _ = slow.physical(deltaUnits: 1, timestamp: 0)
-        _ = slow.step(now: 0.2)
-        _ = slow.physical(deltaUnits: 1, timestamp: 0.2)
-        harness.check(slow.velocity < one * 2,
-                      "慢滚间隔内先衰减，累加更小", "\(slow.velocity)")
-
-        var quarter = engine(sensitivity: 0.25)
-        var half = engine(sensitivity: 0.5)
-        _ = quarter.physical(deltaUnits: 1, timestamp: 0)
-        _ = half.physical(deltaUnits: 1, timestamp: 0)
-        harness.check(abs(quarter.velocity / half.velocity - 0.5) < 1e-12,
-                      "灵敏度线性：0.25 vs 0.5")
-        harness.check(abs(half.velocity - 0.5) < 1e-12,
-                      "灵敏度就是每格 pt/ms", "\(half.velocity)")
-
-        var capped = engine(sensitivity: 0.5, maxVelocity: 1.0)
-        for i in 0..<10 {
-            _ = capped.physical(deltaUnits: 1, timestamp: Double(i) * 0.005)
-        }
-        harness.check(abs(capped.velocity - 1.0) < 1e-12,
-                      "冲量封顶在 maxVelocity", "\(capped.velocity)")
-
-        var horizontal = engine()
-        harness.check(horizontal.start(velocity: 0.6, axis: .horizontal, timestamp: 0),
-                      "可直接以外部速度启动水平惯性")
-        let horizontalFrame = horizontal.step(now: 0.01)
-        harness.check(horizontalFrame?.axis == .horizontal &&
-                      horizontalFrame!.delta > 0,
-                      "水平惯性帧方向为「向右」")
-        let takeover = horizontal.physical(deltaUnits: 1, timestamp: 0.02)
-        harness.check(takeover == .restarted && horizontal.axis == .vertical,
-                      "垂直滚轮接管水平惯性并切换轴")
-
-        var canceled = engine()
-        _ = canceled.physical(deltaUnits: 1, timestamp: 0)
-        _ = canceled.step(now: 0.01)
-        harness.check(canceled.cancel(), "cancel 报告有惯性在跑")
-        harness.check(!canceled.active && canceled.step(now: 0.02) == nil,
-                      "cancel 后立即停止")
     }
 
     private static func testPresetDecay(_ harness: inout Harness) {
@@ -1832,7 +1919,7 @@ enum SelfTest {
     }
 
     private static func printGlideTable() {
-        print("\n[参考表] 到 0.005 pt/ms 停止的总滑行")
+        print("\n[参考表] 平移惯性：到 0.005 pt/ms 停止的总滑行")
         for (label, rate) in [("标准", standardRate), ("快速", fastRate)] {
             let config = InertiaConfig(decelerationRate: rate)
             let distance = InertiaEngine.analyticStopDistance(v0: 2, config: config)
@@ -1840,27 +1927,6 @@ enum SelfTest {
             print(String(format: "     %@ %.3f/ms, v0=2.000 pt/ms → %.1f pt / %.2f s",
                          label, rate, distance, time / 1000))
         }
-        let config = InertiaConfig()
-        let distance = InertiaEngine.analyticStopDistance(v0: 0.5, config: config)
-        let time = InertiaEngine.analyticStopTimeMs(v0: 0.5, config: config)
-        print(String(format: "     标准档默认一格 v0=0.500 pt/ms → %.1f pt / %.2f s",
-                     distance, time / 1000))
-    }
-
-    private static func testWheelUnits(_ harness: inout Harness) {
-        print("\n[5] 物理事件单位归一")
-        harness.check(InertiaEngine.wheelUnits(lineDelta: 1, pointDelta: 10,
-                                               fixedDelta: 0.3) == 1,
-                      "有行增量时优先用行增量")
-        harness.check(abs(InertiaEngine.wheelUnits(lineDelta: 0, pointDelta: 15,
-                                                   fixedDelta: 0) - 1.5) < 1e-12,
-                      "只有像素增量时按 10 像素/格归一")
-        harness.check(InertiaEngine.wheelUnits(lineDelta: 0, pointDelta: 0,
-                                               fixedDelta: 2) == 2,
-                      "只有定点增量时直接使用")
-        harness.check(InertiaEngine.wheelUnits(lineDelta: 0, pointDelta: 0,
-                                               fixedDelta: 0) == 0,
-                      "全零 delta 不启动惯性")
     }
 
     private static func testSyntheticEvent(_ harness: inout Harness) {
@@ -1920,7 +1986,7 @@ enum SelfTest {
 
         let replay = CGEvent(source: nil)!
         SyntheticScroll.markForReplay(replay)
-        harness.check(SyntheticScroll.isMine(replay), "重放的后退点击可被自己识别")
+        harness.check(SyntheticScroll.isMine(replay), "重放的触发键点击可被自己识别")
     }
 
     private static func point(_ x: Double) -> CGPoint {
@@ -2231,7 +2297,7 @@ enum SelfTest {
     }
 
     private static func testPanShortClick(_ harness: inout Harness) {
-        print("\n[短按] 2D 抖动 → 重放后退点击")
+        print("\n[短按] 2D 抖动 → 重放触发键点击")
         var p = PanMachine(config: PanConfig())
         harness.check(p.mouseDown(button: 3, at: point(100), timestamp: 1000) == .engaged,
                       "按下后退键")
@@ -2281,7 +2347,7 @@ enum SelfTest {
 
     private static func testPanGating(_ harness: inout Harness) {
         print("\n[门控] 前进键 / 开关关闭 → 零拦截零合成")
-        var forward = PanMachine(config: PanConfig(backButtonNumber: 3))
+        var forward = PanMachine(config: PanConfig(buttonNumber: 3))
         harness.check(forward.mouseDown(button: 4, at: point(100), timestamp: 1000) == .ignored,
                       "前进键按下不进入平移")
         harness.check(!forward.isActive, "前进键不改变状态")
