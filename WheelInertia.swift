@@ -203,7 +203,7 @@ struct InertiaEngine {
 
 /// 侧键平移参数。
 /// 内部水平轴「向右为正」，垂直轴与 axis1 一致「向上为正」。
-/// 自然滚动 true：右拖 → 内部负（axis2 正 = 向左滚），上拖 → 内部负（axis1 负 = 向下滚）。
+/// 自然滚动 true：右拖 → 内部正（axis2 负 = 向右滚），上拖 → 内部负（axis1 负 = 向下滚）。
 struct PanConfig {
     var enabled: Bool
     var buttonNumber: Int64
@@ -252,7 +252,7 @@ struct PanConfig {
     }
 
     var horizontalSign: Double {
-        (naturalScrolling ? -1.0 : 1.0) * (invert ? -1.0 : 1.0)
+        (naturalScrolling ? 1.0 : -1.0) * (invert ? -1.0 : 1.0)
     }
 
     var verticalSign: Double {
@@ -541,6 +541,67 @@ struct PanMachine {
     }
 }
 
+/// 平移动作 → 实际发出的整数像素滚动事件。控制器和复现台共用同一路径。
+struct PanScrollEvent: Equatable {
+    let axis: ScrollAxis
+    let deltaPoints: Int
+    let phase: GesturePhase
+}
+
+struct PanEventAccumulator {
+    private var horizontalRemainder = 0.0
+    private var verticalRemainder = 0.0
+
+    mutating func consume(_ actions: [PanMachine.Action]) -> [PanScrollEvent] {
+        var events: [PanScrollEvent] = []
+        for action in actions {
+            switch action {
+            case .scroll(let axis, let delta, let phase):
+                if phase == .ended {
+                    reset(axis)
+                    events.append(PanScrollEvent(axis: axis,
+                                                 deltaPoints: 0,
+                                                 phase: .ended))
+                    continue
+                }
+                let pixels = accumulate(delta, axis: axis)
+                if phase == .changed && pixels == 0 { continue }
+                events.append(PanScrollEvent(axis: axis,
+                                             deltaPoints: pixels,
+                                             phase: phase))
+            }
+        }
+        return events
+    }
+
+    mutating func reset() {
+        horizontalRemainder = 0
+        verticalRemainder = 0
+    }
+
+    private mutating func accumulate(_ delta: Double, axis: ScrollAxis) -> Int {
+        switch axis {
+        case .horizontal:
+            horizontalRemainder += delta
+            let whole = horizontalRemainder.rounded(.towardZero)
+            horizontalRemainder -= whole
+            return Int(whole)
+        case .vertical:
+            verticalRemainder += delta
+            let whole = verticalRemainder.rounded(.towardZero)
+            verticalRemainder -= whole
+            return Int(whole)
+        }
+    }
+
+    private mutating func reset(_ axis: ScrollAxis) {
+        switch axis {
+        case .horizontal: horizontalRemainder = 0
+        case .vertical: verticalRemainder = 0
+        }
+    }
+}
+
 // MARK: - 合成事件
 
 /// 只由本进程生成、带双标记的事件。
@@ -694,8 +755,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var permissionTimer: Timer?
     private var stepTimer: Timer?
 
-    private var panHorizontalRemainder = 0.0
-    private var panVerticalRemainder = 0.0
+    private var panAccumulator = PanEventAccumulator()
     private var panDownEvent: CGEvent?
     private var replayGuardUntil: CFAbsoluteTime = 0
     private var detectedButtons: Set<Int64> = []
@@ -1318,8 +1378,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if case .engaged = panMachine.mouseDown(button: button,
                                                     at: point,
                                                     timestamp: timestamp) {
-                panHorizontalRemainder = 0
-                panVerticalRemainder = 0
+                panAccumulator.reset()
                 panDownEvent = event.copy()
                 return nil
             }
@@ -1334,8 +1393,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                             timestamp: timestamp)
             let downEvent = panDownEvent
             panDownEvent = nil
-            panHorizontalRemainder = 0
-            panVerticalRemainder = 0
+            panAccumulator.reset()
             switch result {
             case .ignored:
                 return Unmanaged.passUnretained(event)
@@ -1446,28 +1504,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return Int(whole)
     }
 
-    private func accumulatePanPixels(_ delta: Double, axis: ScrollAxis) -> Int {
-        switch axis {
-        case .horizontal:
-            panHorizontalRemainder += delta
-            let whole = panHorizontalRemainder.rounded(.towardZero)
-            panHorizontalRemainder -= whole
-            return Int(whole)
-        case .vertical:
-            panVerticalRemainder += delta
-            let whole = panVerticalRemainder.rounded(.towardZero)
-            panVerticalRemainder -= whole
-            return Int(whole)
-        }
-    }
-
-    private func resetPanRemainder(_ axis: ScrollAxis) {
-        switch axis {
-        case .horizontal: panHorizontalRemainder = 0
-        case .vertical: panVerticalRemainder = 0
-        }
-    }
-
     private func postMomentum(axis: ScrollAxis,
                               deltaPoints: Int,
                               phase: MomentumPhase) {
@@ -1489,18 +1525,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func postPanActions(_ actions: [PanMachine.Action]) {
-        for action in actions {
-            switch action {
-            case .scroll(let axis, let delta, let phase):
-                if phase == .ended {
-                    resetPanRemainder(axis)
-                    postGesture(axis: axis, deltaPoints: 0, phase: .ended)
-                    continue
-                }
-                let pixels = accumulatePanPixels(delta, axis: axis)
-                if phase == .changed && pixels == 0 { continue }
-                postGesture(axis: axis, deltaPoints: pixels, phase: phase)
-            }
+        for event in panAccumulator.consume(actions) {
+            postGesture(axis: event.axis,
+                        deltaPoints: event.deltaPoints,
+                        phase: event.phase)
         }
     }
 
@@ -1521,8 +1549,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func cancelPan() {
         panDownEvent = nil
-        panHorizontalRemainder = 0
-        panVerticalRemainder = 0
+        panAccumulator.reset()
         postPanActions(panMachine.cancel())
     }
 
@@ -1631,6 +1658,295 @@ private let debugButtonsCallback: CGEventTapCallBack = { _, type, event, _ in
     return Unmanaged.passUnretained(event)
 }
 
+// MARK: - 平移复现台（--self-test / --pan-harness）
+
+private final class FlippedDocumentView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+struct PanHarnessReport {
+    let startX: CGFloat
+    let rightX: CGFloat
+    let leftX: CGFloat
+    let rightAgainX: CGFloat
+    let slowStartX: CGFloat
+    let slowEndX: CGFloat
+    let verticalStartY: CGFloat
+    let verticalUpY: CGFloat
+    let verticalDownY: CGFloat
+    let boundaryRightX: CGFloat
+    let boundaryLeftX: CGFloat
+    let boundaryRightAgainX: CGFloat
+    let horizontalPhases: [GesturePhase]
+    let verticalPhases: [GesturePhase]
+}
+
+struct PanHarnessCheck {
+    let name: String
+    let ok: Bool
+    let detail: String
+}
+
+enum PanHarness {
+    static func makeReport() -> PanHarnessReport {
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 300, height: 300))
+        let document = FlippedDocumentView(frame: NSRect(x: 0, y: 0,
+                                                         width: 4000, height: 4000))
+        scroll.documentView = document
+        scroll.hasHorizontalScroller = true
+        scroll.hasVerticalScroller = true
+
+        func setOrigin(_ x: CGFloat, _ y: CGFloat) {
+            scroll.contentView.scroll(to: NSPoint(x: x, y: y))
+        }
+
+        func origin() -> NSPoint {
+            scroll.documentVisibleRect.origin
+        }
+
+        var machine = PanMachine(config: PanConfig(buttonNumber: 3,
+                                                    sensitivity: 1.25,
+                                                    invert: false,
+                                                    naturalScrolling: true))
+        var accumulator = PanEventAccumulator()
+        var now: TimeInterval = 1000
+
+        func mouseEvent(_ type: CGEventType, _ point: CGPoint) -> CGEvent {
+            let event = CGEvent(mouseEventSource: nil,
+                                mouseType: type,
+                                mouseCursorPosition: point,
+                                mouseButton: .center)!
+            event.setIntegerValueField(.mouseEventButtonNumber, value: 3)
+            return event
+        }
+
+        func apply(_ event: PanScrollEvent) {
+            guard let cg = SyntheticScroll.gestureEvent(axis: event.axis,
+                                                        deltaPoints: event.deltaPoints,
+                                                        phase: event.phase) else {
+                return
+            }
+            let field: Int64
+            switch event.axis {
+            case .horizontal:
+                field = cg.getIntegerValueField(.scrollWheelEventPointDeltaAxis2)
+            case .vertical:
+                field = cg.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
+            }
+
+            var point = scroll.contentView.bounds.origin
+            switch event.axis {
+            case .horizontal:
+                // axis2 正 = 向左滚 → 可见区域 origin.x 减小
+                point.x -= CGFloat(field)
+            case .vertical:
+                // 翻转文档里 axis1 正 = 向上滚 → 可见区域 origin.y 减小
+                point.y -= CGFloat(field)
+            }
+            let maxX = max(0, document.frame.width - scroll.contentView.bounds.width)
+            let maxY = max(0, document.frame.height - scroll.contentView.bounds.height)
+            point.x = min(max(point.x, 0), maxX)
+            point.y = min(max(point.y, 0), maxY)
+            scroll.contentView.scroll(to: point)
+        }
+
+        func feed(_ actions: [PanMachine.Action],
+                  horizontal: inout [GesturePhase],
+                  vertical: inout [GesturePhase]) {
+            for event in accumulator.consume(actions) {
+                switch event.axis {
+                case .horizontal: horizontal.append(event.phase)
+                case .vertical: vertical.append(event.phase)
+                }
+                apply(event)
+            }
+        }
+
+        func down(_ point: CGPoint) {
+            let event = mouseEvent(.otherMouseDown, point)
+            now += 0.01
+            accumulator.reset()
+            _ = machine.mouseDown(button: event.getIntegerValueField(.mouseEventButtonNumber),
+                                  at: event.location,
+                                  timestamp: now)
+        }
+
+        func drag(_ point: CGPoint,
+                  horizontal: inout [GesturePhase],
+                  vertical: inout [GesturePhase]) {
+            let event = mouseEvent(.otherMouseDragged, point)
+            now += 0.01
+            let actions = machine.mouseMoved(to: event.location, timestamp: now)
+            feed(actions, horizontal: &horizontal, vertical: &vertical)
+        }
+
+        func up(_ point: CGPoint,
+                horizontal: inout [GesturePhase],
+                vertical: inout [GesturePhase]) {
+            let event = mouseEvent(.otherMouseUp, point)
+            now += 0.01
+            let result = machine.mouseUp(button: event.getIntegerValueField(.mouseEventButtonNumber),
+                                         at: event.location,
+                                         timestamp: now)
+            if case .finish(let actions, _) = result {
+                feed(actions, horizontal: &horizontal, vertical: &vertical)
+            }
+            accumulator.reset()
+        }
+
+        // 1) 非边界：右 → 左 → 右，不松手
+        setOrigin(1000, 1000)
+        var horizontalPhases: [GesturePhase] = []
+        var verticalPhases: [GesturePhase] = []
+        let startX = origin().x
+        down(CGPoint(x: 500, y: 500))
+        drag(CGPoint(x: 520, y: 500), horizontal: &horizontalPhases, vertical: &verticalPhases)
+        let rightX = origin().x
+        drag(CGPoint(x: 480, y: 500), horizontal: &horizontalPhases, vertical: &verticalPhases)
+        let leftX = origin().x
+        drag(CGPoint(x: 500, y: 500), horizontal: &horizontalPhases, vertical: &verticalPhases)
+        let rightAgainX = origin().x
+        up(CGPoint(x: 500, y: 500), horizontal: &horizontalPhases, vertical: &verticalPhases)
+
+        // 2) 亚像素慢拖：先用 5 点起手，再 10 次 0.3 点
+        setOrigin(1000, 1000)
+        var slowHorizontal: [GesturePhase] = []
+        var slowVertical: [GesturePhase] = []
+        down(CGPoint(x: 500, y: 500))
+        drag(CGPoint(x: 505, y: 500), horizontal: &slowHorizontal, vertical: &slowVertical)
+        let slowStartX = origin().x
+        for index in 1...10 {
+            drag(CGPoint(x: 505 + 0.3 * CGFloat(index), y: 500),
+                 horizontal: &slowHorizontal,
+                 vertical: &slowVertical)
+        }
+        let slowEndX = origin().x
+        up(CGPoint(x: 508, y: 500), horizontal: &slowHorizontal, vertical: &slowVertical)
+
+        // 3) 垂直对照：顶边起手向上拖
+        setOrigin(1000, 0)
+        var verticalOnly: [GesturePhase] = []
+        var unusedHorizontal: [GesturePhase] = []
+        let verticalStartY = origin().y
+        down(CGPoint(x: 500, y: 500))
+        drag(CGPoint(x: 500, y: 480), horizontal: &unusedHorizontal, vertical: &verticalOnly)
+        let verticalUpY = origin().y
+        drag(CGPoint(x: 500, y: 510), horizontal: &unusedHorizontal, vertical: &verticalOnly)
+        let verticalDownY = origin().y
+        up(CGPoint(x: 500, y: 510), horizontal: &unusedHorizontal, vertical: &verticalOnly)
+
+        // 4) 左边界：右拖（应离开边界）→ 左拖 → 右拖
+        setOrigin(0, 0)
+        var boundaryHorizontal: [GesturePhase] = []
+        var boundaryVertical: [GesturePhase] = []
+        down(CGPoint(x: 500, y: 500))
+        drag(CGPoint(x: 520, y: 500), horizontal: &boundaryHorizontal, vertical: &boundaryVertical)
+        let boundaryRightX = origin().x
+        drag(CGPoint(x: 480, y: 500), horizontal: &boundaryHorizontal, vertical: &boundaryVertical)
+        let boundaryLeftX = origin().x
+        drag(CGPoint(x: 500, y: 500), horizontal: &boundaryHorizontal, vertical: &boundaryVertical)
+        let boundaryRightAgainX = origin().x
+        up(CGPoint(x: 500, y: 500), horizontal: &boundaryHorizontal, vertical: &boundaryVertical)
+
+        // 相位用非边界水平 + 垂直对照两段
+        verticalPhases = verticalPhases + verticalOnly
+
+        return PanHarnessReport(
+            startX: startX,
+            rightX: rightX,
+            leftX: leftX,
+            rightAgainX: rightAgainX,
+            slowStartX: slowStartX,
+            slowEndX: slowEndX,
+            verticalStartY: verticalStartY,
+            verticalUpY: verticalUpY,
+            verticalDownY: verticalDownY,
+            boundaryRightX: boundaryRightX,
+            boundaryLeftX: boundaryLeftX,
+            boundaryRightAgainX: boundaryRightAgainX,
+            horizontalPhases: horizontalPhases,
+            verticalPhases: verticalPhases
+        )
+    }
+
+    static func checks(_ report: PanHarnessReport) -> [PanHarnessCheck] {
+        let h = report.horizontalPhases
+        let v = report.verticalPhases
+        return [
+            PanHarnessCheck(
+                name: "右拖 → documentVisibleRect.x 正位移",
+                ok: report.rightX > report.startX,
+                detail: "start=\(report.startX) right=\(report.rightX)"
+            ),
+            PanHarnessCheck(
+                name: "左拖 → 负位移",
+                ok: report.leftX < report.rightX,
+                detail: "right=\(report.rightX) left=\(report.leftX)"
+            ),
+            PanHarnessCheck(
+                name: "右→左→右不松手都能滚",
+                ok: report.rightAgainX > report.leftX,
+                detail: "left=\(report.leftX) rightAgain=\(report.rightAgainX)"
+            ),
+            PanHarnessCheck(
+                name: "亚像素慢拖累计至少 1 pt 就滚",
+                ok: abs(report.slowEndX - report.slowStartX) >= 1,
+                detail: "slowStart=\(report.slowStartX) slowEnd=\(report.slowEndX)"
+            ),
+            PanHarnessCheck(
+                name: "慢拖方向为正（与右拖一致）",
+                ok: report.slowEndX > report.slowStartX,
+                detail: "slowStart=\(report.slowStartX) slowEnd=\(report.slowEndX)"
+            ),
+            PanHarnessCheck(
+                name: "垂直上拖正常（下滚）",
+                ok: report.verticalUpY > report.verticalStartY,
+                detail: "startY=\(report.verticalStartY) upY=\(report.verticalUpY)"
+            ),
+            PanHarnessCheck(
+                name: "垂直下拖正常（回滚）",
+                ok: report.verticalDownY < report.verticalUpY,
+                detail: "upY=\(report.verticalUpY) downY=\(report.verticalDownY)"
+            ),
+            PanHarnessCheck(
+                name: "左边界右拖不卡死",
+                ok: report.boundaryRightX > 0,
+                detail: "boundaryRight=\(report.boundaryRightX)"
+            ),
+            PanHarnessCheck(
+                name: "水平相位 began → changed → ended",
+                ok: h.first == .began && h.contains(.changed) && h.last == .ended,
+                detail: "\(h)"
+            ),
+            PanHarnessCheck(
+                name: "垂直相位 began → changed → ended",
+                ok: v.first == .began && v.contains(.changed) && v.last == .ended,
+                detail: "\(v)"
+            ),
+        ]
+    }
+
+    static func runCLI() -> Bool {
+        let report = makeReport()
+        print("== Wheel Inertia pan harness ==")
+        print("非边界 x: start=\(report.startX) right=\(report.rightX) left=\(report.leftX) rightAgain=\(report.rightAgainX)")
+        print("慢拖 x: \(report.slowStartX) -> \(report.slowEndX)")
+        print("垂直 y: start=\(report.verticalStartY) up=\(report.verticalUpY) down=\(report.verticalDownY)")
+        print("左边界 x: right=\(report.boundaryRightX) left=\(report.boundaryLeftX) rightAgain=\(report.boundaryRightAgainX)")
+        print("水平相位: \(report.horizontalPhases)")
+        print("垂直相位: \(report.verticalPhases)")
+        print("")
+        let checks = checks(report)
+        for check in checks {
+            print("\(check.ok ? "✅" : "❌") \(check.name) — \(check.detail)")
+        }
+        let failed = checks.filter { !$0.ok }.count
+        print("")
+        print(failed == 0 ? "pan harness 通过" : "pan harness 失败：\(failed) 项")
+        return failed == 0
+    }
+}
+
 // MARK: - 自检
 
 enum SelfTest {
@@ -1710,6 +2026,7 @@ enum SelfTest {
         testPanButtonMigration(&harness)
         testButtonCapture(&harness)
         testPanTriggerButtons(&harness)
+        testPanHarness(&harness)
         testPanNaturalDirections(&harness)
         testPanHorizontalInvertAndSensitivity(&harness)
         testPanPhasesAndRelease(&harness)
@@ -2097,6 +2414,17 @@ enum SelfTest {
                      horizontalFrames.count, horizontalTotal))
     }
 
+    private static func testPanHarness(_ harness: inout Harness) {
+        print("\n[复现台] NSScrollView documentVisibleRect")
+        let report = PanHarness.makeReport()
+        for check in PanHarness.checks(report) {
+            harness.check(check.ok, check.name, check.detail)
+        }
+        print(String(format: "     x: start=%.1f right=%.1f left=%.1f rightAgain=%.1f; 慢拖 %.1f→%.1f; 左边界 right=%.1f",
+                     report.startX, report.rightX, report.leftX, report.rightAgainX,
+                     report.slowStartX, report.slowEndX, report.boundaryRightX))
+    }
+
     private static func testPanNaturalDirections(_ harness: inout Harness) {
         print("\n[侧键垂直] 自然滚动两种取值的方向")
 
@@ -2159,16 +2487,16 @@ enum SelfTest {
         _ = natural.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
         let right = natural.mouseMoved(to: point(110, 100), timestamp: 1000.02)
         let rightHorizontal = axisAction(right, axis: .horizontal)
-        harness.check(rightHorizontal?.delta == -10 && rightHorizontal?.phase == .began,
-                      "自然=1：向右拖 → 水平内部 -10",
+        harness.check(rightHorizontal?.delta == 10 && rightHorizontal?.phase == .began,
+                      "自然=1：向右拖 → 水平内部 +10",
                       "\(right)")
         if let delta = rightHorizontal?.delta, let field = axisEventSign(axis: .horizontal, delta: delta) {
-            harness.check(field > 0, "自然=1：axis2 为正（向左滚）")
+            harness.check(field < 0, "自然=1：axis2 为负（向右滚）")
         }
         let left = natural.mouseMoved(to: point(100, 100), timestamp: 1000.04)
         let leftHorizontal = axisAction(left, axis: .horizontal)
-        harness.check(leftHorizontal?.delta == 10 && leftHorizontal?.phase == .changed,
-                      "自然=1：左移 → 水平 +10",
+        harness.check(leftHorizontal?.delta == -10 && leftHorizontal?.phase == .changed,
+                      "自然=1：左移 → 水平 -10",
                       "\(left)")
         _ = natural.mouseUp(button: 3, at: point(100, 100), timestamp: 1000.05)
 
@@ -2179,13 +2507,13 @@ enum SelfTest {
         let invertedMove = inverted.mouseMoved(to: point(110, 90), timestamp: 1000.02)
         let invertedHorizontal = axisAction(invertedMove, axis: .horizontal)
         let invertedVertical = axisAction(invertedMove, axis: .vertical)
-        harness.check(invertedHorizontal?.delta == 10 &&
+        harness.check(invertedHorizontal?.delta == -10 &&
                       invertedVertical?.delta == 10,
                       "平移方向反转覆盖两轴",
                       "\(invertedMove)")
         if let delta = invertedHorizontal?.delta,
            let field = axisEventSign(axis: .horizontal, delta: delta) {
-            harness.check(field < 0, "反转后 axis2 为负（向右滚）")
+            harness.check(field > 0, "反转后 axis2 为正（向左滚）")
         }
         _ = inverted.mouseUp(button: 3, at: point(110, 90), timestamp: 1000.05)
 
@@ -2196,8 +2524,8 @@ enum SelfTest {
         let traditionalRight = traditional.mouseMoved(to: point(110, 100),
                                                        timestamp: 1000.02)
         let traditionalHorizontal = axisAction(traditionalRight, axis: .horizontal)
-        harness.check(traditionalHorizontal?.delta == 10,
-                      "自然=0：向右拖 → 水平 +10（向右滚）",
+        harness.check(traditionalHorizontal?.delta == -10,
+                      "自然=0：向右拖 → 水平 -10（向左滚）",
                       "\(traditionalRight)")
         _ = traditional.mouseUp(button: 3, at: point(110, 100), timestamp: 1000.05)
 
@@ -2208,8 +2536,8 @@ enum SelfTest {
         let singleMove = single.mouseMoved(to: point(110, 90), timestamp: 1000.02)
         let singleH = axisAction(singleMove, axis: .horizontal)?.delta ?? 0
         let singleV = axisAction(singleMove, axis: .vertical)?.delta ?? 0
-        harness.check(singleH == -10 && singleV == -10,
-                      "灵敏度 1×：两轴位移 -10 / -10",
+        harness.check(singleH == 10 && singleV == -10,
+                      "灵敏度 1×：两轴位移 +10 / -10",
                       "\(singleMove)")
 
         var doubled = PanMachine(config: PanConfig(sensitivity: 2.0,
@@ -2219,7 +2547,7 @@ enum SelfTest {
         let doubledMove = doubled.mouseMoved(to: point(110, 90), timestamp: 1000.02)
         let doubledH = axisAction(doubledMove, axis: .horizontal)?.delta ?? 0
         let doubledV = axisAction(doubledMove, axis: .vertical)?.delta ?? 0
-        harness.check(doubledH == -20 && doubledV == -20,
+        harness.check(doubledH == 20 && doubledV == -20,
                       "灵敏度 2×：两轴位移严格加倍",
                       "\(doubledMove)")
     }
@@ -2254,9 +2582,9 @@ enum SelfTest {
                       verticalPhases.contains(.changed) &&
                       verticalPhases.last == .ended,
                       "垂直轴 began → changed → ended")
-        harness.check(close(releaseVelocity.horizontal, -750) &&
+        harness.check(close(releaseVelocity.horizontal, 750) &&
                       close(releaseVelocity.vertical, -750),
-                      "松手两轴速度均为 -750 pt/s",
+                      "松手速度：水平 +750 / 垂直 -750 pt/s",
                       "\(releaseVelocity)")
 
         var horizontalEngine = engine()
@@ -2280,7 +2608,7 @@ enum SelfTest {
         harness.check(horizontalFrames.allSatisfy { $0.axis == .horizontal } &&
                       verticalFrames.allSatisfy { $0.axis == .vertical },
                       "两轴惯性帧轴正确")
-        harness.check(horizontal.allSatisfy { $0 < 0 } && vertical.allSatisfy { $0 < 0 },
+        harness.check(horizontal.allSatisfy { $0 > 0 } && vertical.allSatisfy { $0 < 0 },
                       "两轴惯性方向与拖动一致")
         harness.check(zip(horizontal, horizontal.dropFirst()).allSatisfy { abs($1) < abs($0) } &&
                       zip(vertical, vertical.dropFirst()).allSatisfy { abs($1) < abs($0) },
@@ -2387,13 +2715,17 @@ enum SelfTest {
             harness.check(false, "反向移动后能正常松手")
             return
         }
-        harness.check(velocity.horizontal > 0 && velocity.vertical == 0,
-                      "自然滚动下左移松手 → 水平内部正速度，垂直无速度",
+        harness.check(velocity.horizontal < 0 && velocity.vertical == 0,
+                      "自然滚动下左移松手 → 水平内部负速度，垂直无速度",
                       "\(velocity)")
     }
 }
 
 // MARK: - 入口
+
+if CommandLine.arguments.contains("--pan-harness") {
+    exit(PanHarness.runCLI() ? 0 : 1)
+}
 
 if CommandLine.arguments.contains("--debug-buttons") {
     DebugButtons.run()
