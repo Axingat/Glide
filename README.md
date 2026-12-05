@@ -48,6 +48,7 @@ codesign -dv "Wheel Inertia.app"
   平移按键 >        左/右/中/后退/前进/已探测的其他键号
   侧键灵敏度（两轴）> 0.5×–3.0×，默认 1.25×
   轴锁定 >          按目标（滚动条方向，默认） / 主导轴 / 自由（两轴都发）
+  穿透模式 >        自动（默认：rangeUnknown 滚轮格，其余手势） / 手势 / 滚轮格
   平移方向反转     默认关，覆盖两轴
 ────────────
 恢复默认
@@ -102,19 +103,23 @@ defaults write local.wheel-inertia panButtonNumber -int 3
   - `both` / 探测失败 / 超时：走主导轴逻辑——累计 6 pt 后锁主轴，锁定前不发；次轴一律 0；每个事件次轴 >1.5×主轴且连续 3 个事件才切换。
   - `none`（无滚动条、无限画布、自绘滚动）：自由两轴都发，不限制斜移。
   - `rangeUnknown`（有 AXScrollArea 但 AX 没有 scrollbar/range，Orca/Electron 常见）：按自由两轴处理。
-  - `none`/`rangeUnknown` 的持续平移中，每约 250ms（同一个手势内）补一次 `ended` + 新的 `began`，让 Chromium 重新解析嵌套滚动链；不重置累计位移、方向锁定和松手惯性。明确探测到 `both/horizontalOnly/verticalOnly` 的 App 不重建，只开一条序列。
+  - `rangeUnknown` 在“穿透模式=自动”下改用**滚轮格**：`continuous=0`、像素 `PointDeltaAxis1/2`、无 scroll/momentum phase；Chromium 当普通滚动自己平滑，惯性按衰减 tick 继续发，不走 gesture/重建。
+  - 仍然是手势模式时，`none`/`rangeUnknown` **只在停顿后重建**：连续移动不重建；检测到上一帧到本帧 ≥120ms 无位移，下一帧才补 `ended` + 新 `began`，不重置累计位移/方向锁定/惯性。明确滚动条目标不重建。
   - 手势开始先用**同一 App（pid + bundle id）的缓存**立即定策略（TTL 45s）；没有缓存则先按自由两轴立即发，AX 探测在后台，结果只影响后续帧。菜单可手动选“主导轴”或“自由”绕过探测。
   - `both` 的 6 pt 判定期只累计不发送；判定完成后用 `.began` 把这 6 pt 按主轴补发，位移不丢。
 
 ## 诊断：侧键平移到底发没发、Finder 收没收到
 
-### `--debug-pan`（只打日志，不改变行为）
+### 日志（默认写盘）
+
+每次启动都会写 `/tmp/wheel-inertia-debug-pan.log`，不需要特殊参数；`--debug-pan` 只是额外打到 stdout。
 
 ```sh
-pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'; open "Wheel Inertia.app" --args --debug-pan; tail -f /tmp/wheel-inertia-debug-pan.log
+pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'; open "Wheel Inertia.app"; tail -f /tmp/wheel-inertia-debug-pan.log
 ```
 
-- 首行打印 `ax=` / `post=` / `natural=` / `axisLock=` / 平移按键和灵敏度；先确认 `ax=true` 且 `post=true`（没有就去菜单授权；ad-hoc 重建后授权可能失效）。`axisLock=target` 时还会打印 AX 探测结果/耗时/缓存。
+- 首行打印 `ax=` / `post=` / `natural=` / `axisLock=` / `passthrough=` / 平移按键和灵敏度；先确认 `ax=true` 且 `post=true`（没有就去菜单授权；ad-hoc 重建后授权可能失效）。`axisLock=target` 时还会打印 AX 探测结果/耗时/缓存。
+- 每帧 emit 行包含 `mode=gesture|wheelGrid`、axis、delta、连续/phase、`dt=` 帧间隔；另有 `gesture start mode=... entered=1`、`rebuild-sequence`、首个 action 耗时和 probe 完成耗时。
 - 拖动时打印光标 `point=(x,y)` 与 `raw=(x,y)`（`kCGMouseEventDeltaX/Y` 原始相对位移）、`action ... pixels=`、实际发出的 `emit gesture ... point1= point2= scrollPhase=`，以及被吞的 `swallow down/up/drag button=`。
 - 在 Finder 列视图末端复现时，日志能直接分开：
   - 有 `emit gesture axis=horizontal ... point2=负`（自然=0 右拖）但 Finder 不动 → 事件已发，末端边界；

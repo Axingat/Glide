@@ -215,6 +215,41 @@ enum AxisLockMode: String, CaseIterable {
     }
 }
 
+enum EmitMode: String {
+    case gesture
+    case wheelGrid
+
+    var title: String {
+        switch self {
+        case .gesture: return "手势"
+        case .wheelGrid: return "滚轮格"
+        }
+    }
+}
+
+enum PassthroughMode: String, CaseIterable {
+    case automatic
+    case gesture
+    case wheelGrid
+
+    var title: String {
+        switch self {
+        case .automatic: return "自动（有滚动条手势，rangeUnknown 滚轮格）"
+        case .gesture: return "手势"
+        case .wheelGrid: return "滚轮格"
+        }
+    }
+
+    func resolve(probe: ScrollProbeResult?) -> EmitMode {
+        switch self {
+        case .gesture: return .gesture
+        case .wheelGrid: return .wheelGrid
+        case .automatic:
+            return probe == .rangeUnknown ? .wheelGrid : .gesture
+        }
+    }
+}
+
 /// AX 探测出的目标滚动能力。
 enum ScrollProbeResult: String {
     case horizontalOnly
@@ -405,10 +440,9 @@ struct PanMachine {
     private var switchVotes = 0
     private var motionStyle: MotionStyle = .dominant
     private var rangeUnknownMode = false
-    private var lastSequenceRebuildTime: TimeInterval = 0
-    private var movementSinceRebuild = 0.0
+    private var lastMovementTime: TimeInterval = 0
 
-    private static let sequenceRebuildInterval: TimeInterval = 0.25
+    private static let pauseRebuildThreshold: TimeInterval = 0.12
 
     private static let axisLockThreshold = 6.0
     private static let switchRatio = 1.5
@@ -447,8 +481,7 @@ struct PanMachine {
             motionStyle = .dominant
         }
         rangeUnknownMode = false
-        lastSequenceRebuildTime = timestamp
-        movementSinceRebuild = 0
+        lastMovementTime = timestamp
         startPoint = point
         lastPoint = point
         travelPoint = point
@@ -469,13 +502,15 @@ struct PanMachine {
         appendSample(timestamp, next)
 
         let move = delta(from: lastPoint, to: next)
-        movementSinceRebuild += abs(move.horizontal) + abs(move.vertical)
         if shouldRebuildSequence(move: move, timestamp: timestamp) {
             lastPoint = next
+            lastMovementTime = timestamp
             return rebuildSequence(move: move, timestamp: timestamp)
         }
+        if abs(move.horizontal) + abs(move.vertical) > 0.0001 {
+            lastMovementTime = timestamp
+        }
 
-        let wasActive = hasBegunAny || lockedAxis != nil
         let result: [Action]
         if motionStyle == .free {
             if !hasBegunAny {
@@ -497,10 +532,6 @@ struct PanMachine {
             case .free:
                 result = []
             }
-        }
-        if !wasActive && (hasBegunAny || lockedAxis != nil) {
-            lastSequenceRebuildTime = timestamp
-            movementSinceRebuild = 0
         }
         return result
     }
@@ -840,8 +871,7 @@ struct PanMachine {
                                         timestamp: TimeInterval) -> Bool {
         guard rangeUnknownMode,
               hasBegunAny || lockedAxis != nil,
-              timestamp - lastSequenceRebuildTime >= Self.sequenceRebuildInterval,
-              movementSinceRebuild > 0.5,
+              timestamp - lastMovementTime >= Self.pauseRebuildThreshold,
               abs(move.horizontal) + abs(move.vertical) > 0.0001 else {
             return false
         }
@@ -895,8 +925,6 @@ struct PanMachine {
                                    phase: .began))
         }
 
-        lastSequenceRebuildTime = timestamp
-        movementSinceRebuild = 0
         return actions
     }
 
@@ -1032,8 +1060,7 @@ struct PanMachine {
         switchVotes = 0
         motionStyle = .dominant
         rangeUnknownMode = false
-        lastSequenceRebuildTime = 0
-        movementSinceRebuild = 0
+        lastMovementTime = 0
         samples.removeAll(keepingCapacity: true)
     }
 }
@@ -1065,10 +1092,20 @@ enum SyntheticScroll {
                   momentumPhase: 0)
     }
 
+    /// 滚轮格：continuous=0，像素 PointDelta，无 phase/momentum。
+    static func wheelGridEvent(axis: ScrollAxis, deltaPoints: Int) -> CGEvent? {
+        makeEvent(axis: axis,
+                  deltaPoints: deltaPoints,
+                  scrollPhase: 0,
+                  momentumPhase: 0,
+                  continuous: false)
+    }
+
     private static func makeEvent(axis: ScrollAxis,
                                   deltaPoints: Int,
                                   scrollPhase: Int64,
-                                  momentumPhase: Int64) -> CGEvent? {
+                                  momentumPhase: Int64,
+                                  continuous: Bool = true) -> CGEvent? {
         guard let source else { return nil }
         let clamped = max(min(deltaPoints, maxPixelDelta), -maxPixelDelta)
         // 内部水平轴「向右为正」；CG axis2 正方向是向左，所以这里取反。
@@ -1100,7 +1137,7 @@ enum SyntheticScroll {
                                       value: Double(fieldDelta))
         }
 
-        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: continuous ? 1 : 0)
         event.setIntegerValueField(.scrollWheelEventScrollPhase, value: scrollPhase)
         event.setIntegerValueField(.scrollWheelEventMomentumPhase, value: momentumPhase)
         mark(event)
@@ -1127,7 +1164,9 @@ enum SyntheticScroll {
 
 /// --debug-pan：只写日志，不改变任何事件处理。
 enum DebugPan {
-    static let enabled = CommandLine.arguments.contains("--debug-pan")
+    // 默认写盘；--self-test 不写。--debug-pan 只额外打到 stdout。
+    static let enabled = !CommandLine.arguments.contains("--self-test")
+    static let verbose = CommandLine.arguments.contains("--debug-pan")
     static let path = "/tmp/wheel-inertia-debug-pan.log"
     private static var handle: FileHandle?
 
@@ -1136,14 +1175,14 @@ enum DebugPan {
         setbuf(stdout, nil)
         try? "".write(toFile: path, atomically: true, encoding: .utf8)
         handle = FileHandle(forWritingAtPath: path)
-        log("=== Wheel Inertia --debug-pan ===")
+        log("=== Wheel Inertia pan log ===")
         log("pid=\(getpid()) ax=\(AXIsProcessTrusted()) post=\(CGPreflightPostEventAccess()) natural=\(SystemSettings.isNaturalScrolling())")
     }
 
     static func log(_ message: String) {
         guard enabled else { return }
         let line = String(format: "%.3f %@", Date().timeIntervalSince1970, message)
-        print(line)
+        if verbose { print(line) }
         if let data = (line + "\n").data(using: .utf8) {
             handle?.write(data)
         }
@@ -1842,6 +1881,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         static let panInvert = "panDirectionInvert"
         static let panButton = "panButtonNumber"
         static let axisLock = "axisLockMode"
+        static let passthrough = "passthroughMode"
         static let legacyBackButton = "backButtonNumber"
     }
 
@@ -1876,6 +1916,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var panInvert = PanConfig.defaultInvert
     private var panButtonNumber: Int64 = PanButtonMigration.defaultButton
     private var axisLock = PanConfig.defaultAxisLock
+    private var passthroughMode = PassthroughMode.automatic
+    private var gestureEmitMode = EmitMode.gesture
+    private var gestureProbeResult: ScrollProbeResult?
 
     private var trusted = false
     private var tap: CFMachPort?
@@ -1892,6 +1935,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var debugLastPoint: CGPoint?
     private var gestureGeneration = 0
     private var gestureStartTime: CFAbsoluteTime?
+    private var lastEmitTime: CFAbsoluteTime?
     private var firstActionReported = false
     private(set) var syntheticPostCount = 0
 
@@ -1906,6 +1950,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var panSensitivityMenu: NSMenu!
     private var panInvertItem: NSMenuItem!
     private var axisLockMenu: NSMenu!
+    private var passthroughMenu: NSMenu!
 
     // MARK: 生命周期
 
@@ -1918,6 +1963,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Key.panSensitivity: 1.25,
             Key.panInvert: PanConfig.defaultInvert,
             Key.axisLock: PanConfig.defaultAxisLock.rawValue,
+            Key.passthrough: PassthroughMode.automatic.rawValue,
         ])
         loadSettings()
         setupStatusItem()
@@ -1925,7 +1971,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshEnvironment(force: true)
         if DebugPan.enabled {
             let pan = panMachine.config
-            DebugPan.log("config enabled=\(enabled) button=\(panButtonNumber) sensitivity=\(panSensitivity) invert=\(panInvert) natural=\(pan.naturalScrolling) axisLock=\(pan.axisLock.rawValue) clickThreshold=\(pan.clickDistanceThreshold) tap=\(tap != nil) ax=\(AXIsProcessTrusted())")
+            DebugPan.log("config enabled=\(enabled) button=\(panButtonNumber) sensitivity=\(panSensitivity) invert=\(panInvert) natural=\(pan.naturalScrolling) axisLock=\(pan.axisLock.rawValue) passthrough=\(passthroughMode.rawValue) clickThreshold=\(pan.clickDistanceThreshold) tap=\(tap != nil) ax=\(AXIsProcessTrusted())")
         }
     }
 
@@ -1970,7 +2016,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             axisLock = .dominant
         } else {
             axisLock = PanConfig.defaultAxisLock
+        passthroughMode = .automatic
         }
+        passthroughMode = PassthroughMode(rawValue: defaults.string(forKey: Key.passthrough) ?? "")
+            ?? .automatic
         let pan = PanConfig(
             enabled: enabled,
             buttonNumber: panButtonNumber,
@@ -1994,6 +2043,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         defaults.set(panInvert, forKey: Key.panInvert)
         defaults.set(Int(panButtonNumber), forKey: Key.panButton)
         defaults.set(axisLock.rawValue, forKey: Key.axisLock)
+        defaults.set(passthroughMode.rawValue, forKey: Key.passthrough)
     }
 
     private func applyConfig() {
@@ -2129,6 +2179,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         axisLockRoot.submenu = axisLockMenu
         menu.addItem(axisLockRoot)
 
+        let passthroughRoot = NSMenuItem(title: "穿透模式",
+                                         action: nil,
+                                         keyEquivalent: "")
+        passthroughMenu = NSMenu(title: "穿透模式")
+        for mode in PassthroughMode.allCases {
+            let item = NSMenuItem(title: mode.title,
+                                  action: #selector(pickPassthrough(_:)),
+                                  keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            passthroughMenu.addItem(item)
+        }
+        passthroughRoot.submenu = passthroughMenu
+        menu.addItem(passthroughRoot)
+
         panInvertItem = NSMenuItem(title: "平移方向反转",
                                    action: #selector(togglePanInvert),
                                    keyEquivalent: "")
@@ -2201,6 +2266,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for item in axisLockMenu.items {
             if let raw = item.representedObject as? String {
                 item.state = raw == axisLock.rawValue ? .on : .off
+            }
+        }
+        for item in passthroughMenu.items {
+            if let raw = item.representedObject as? String {
+                item.state = raw == passthroughMode.rawValue ? .on : .off
             }
         }
         panInvertItem.state = panInvert ? .on : .off
@@ -2327,6 +2397,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         applyConfig()
         persistSettings()
         updateMenu()
+    }
+
+    @objc private func pickPassthrough(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = PassthroughMode(rawValue: raw) else { return }
+        passthroughMode = mode
+        if panMachine.isActive {
+            gestureEmitMode = mode.resolve(probe: gestureProbeResult)
+        }
+        persistSettings()
+        updateMenu()
+        DebugPan.log("passthrough=\(mode.rawValue) emit=\(gestureEmitMode.rawValue)")
     }
 
     @objc private func pickAxisLock(_ sender: NSMenuItem) {
@@ -2598,28 +2680,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 gestureGeneration += 1
                 let generation = gestureGeneration
                 gestureStartTime = CACurrentMediaTime()
+                lastEmitTime = nil
                 firstActionReported = false
+                gestureProbeResult = nil
                 if panMachine.config.axisLock == .target {
                     let start = CACurrentMediaTime()
                     let cached = ScrollProbe.cachedResult(at: point)
                     switch ScrollProbe.launchDecision(cachedResult: cached?.result) {
                     case .cached(let result):
+                        gestureProbeResult = result
+                        gestureEmitMode = passthroughMode.resolve(probe: result)
                         panMachine.applyProbe(result)
-                        DebugPan.log(String(format: "probe cache hit app=%@ result=%@ elapsed=%.1fms",
+                        DebugPan.log(String(format: "probe cache hit app=%@ result=%@ emit=%@ elapsed=%.1fms",
                                             cached?.key ?? "unknown", result.title,
+                                            gestureEmitMode.rawValue,
                                             (CACurrentMediaTime() - start) * 1000))
                     case .probe:
                         // 没有缓存：先自由两轴，保证第一帧立刻动；探测在后台。
+                        gestureEmitMode = passthroughMode.resolve(probe: nil)
                         panMachine.applyProbe(.none)
-                        DebugPan.log(String(format: "probe default=none/free (no cache) elapsed=%.1fms",
+                        DebugPan.log(String(format: "probe default=none/free (no cache) emit=%@ elapsed=%.1fms",
+                                            gestureEmitMode.rawValue,
                                             (CACurrentMediaTime() - start) * 1000))
                         DebugPan.log("probe start point=(\(point.x),\(point.y))")
                         ScrollProbe.request(point: point) { [weak self] result, report in
-                            guard let self, self.gestureGeneration == generation else { return }
+                            guard let self, self.gestureGeneration == generation,
+                                  self.panMachine.isActive else { return }
+                            self.gestureProbeResult = result
+                            self.gestureEmitMode = self.passthroughMode.resolve(probe: result)
                             self.panMachine.applyProbe(result)
                             if DebugPan.enabled {
-                                DebugPan.log(String(format: "probe result=%@ h=%@ v=%@ cache=%@ duration=%.1fms error=%@",
+                                DebugPan.log(String(format: "probe result=%@ emit=%@ h=%@ v=%@ cache=%@ duration=%.1fms error=%@",
                                                     result.title,
+                                                    self.gestureEmitMode.rawValue,
                                                     report.horizontal ? "yes" : "no",
                                                     report.vertical ? "yes" : "no",
                                                     report.cacheHit ? "yes" : "no",
@@ -2631,7 +2724,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             }
                         }
                     }
+                } else {
+                    gestureEmitMode = passthroughMode.resolve(probe: nil)
                 }
+                DebugPan.log("gesture start mode=\(gestureEmitMode.rawValue) entered=1 passthrough=\(passthroughMode.rawValue) axisLock=\(panMachine.config.axisLock.rawValue)")
                 return nil
             }
             return Unmanaged.passUnretained(event)
@@ -2811,9 +2907,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func takeEmitInterval() -> Double {
+        let now = CACurrentMediaTime()
+        let interval = lastEmitTime.map { (now - $0) * 1000 } ?? 0
+        lastEmitTime = now
+        return interval
+    }
+
+    private func postWheelGrid(axis: ScrollAxis, deltaPoints: Int) {
+        guard deltaPoints != 0,
+              let event = SyntheticScroll.wheelGridEvent(axis: axis,
+                                                         deltaPoints: deltaPoints) else {
+            return
+        }
+        let dt = takeEmitInterval()
+        if DebugPan.enabled {
+            DebugPan.log(String(format: "emit wheelGrid mode=%@ axis=%@ delta=%d continuous=%lld point1=%lld point2=%lld scrollPhase=%lld momentumPhase=%lld dt=%.2fms",
+                                gestureEmitMode.rawValue,
+                                axis == .horizontal ? "horizontal" : "vertical",
+                                deltaPoints,
+                                event.getIntegerValueField(.scrollWheelEventIsContinuous),
+                                event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1),
+                                event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2),
+                                event.getIntegerValueField(.scrollWheelEventScrollPhase),
+                                event.getIntegerValueField(.scrollWheelEventMomentumPhase),
+                                dt))
+        }
+        syntheticPostCount += 1
+        event.post(tap: .cghidEventTap)
+    }
+
     private func postMomentum(axis: ScrollAxis,
                               deltaPoints: Int,
                               phase: MomentumPhase) {
+        if gestureEmitMode == .wheelGrid {
+            if deltaPoints != 0 {
+                postWheelGrid(axis: axis, deltaPoints: deltaPoints)
+            }
+            return
+        }
         guard let event = SyntheticScroll.momentumEvent(axis: axis,
                                                         deltaPoints: deltaPoints,
                                                         phase: phase) else {
@@ -2821,7 +2953,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         if DebugPan.enabled {
-            DebugPan.log(String(format: "emit momentum axis=%@ internal=%d phase=%d point1=%lld point2=%lld fixed1=%.1f fixed2=%.1f continuous=%lld scrollPhase=%lld momentumPhase=%lld",
+            let dt = takeEmitInterval()
+            DebugPan.log(String(format: "emit momentum mode=%@ axis=%@ internal=%d phase=%d point1=%lld point2=%lld fixed1=%.1f fixed2=%.1f continuous=%lld scrollPhase=%lld momentumPhase=%lld dt=%.2fms",
+                                gestureEmitMode.rawValue,
                                 axis == .horizontal ? "horizontal" : "vertical",
                                 deltaPoints, phase.rawValue,
                                 event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1),
@@ -2830,7 +2964,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                 event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2),
                                 event.getIntegerValueField(.scrollWheelEventIsContinuous),
                                 event.getIntegerValueField(.scrollWheelEventScrollPhase),
-                                event.getIntegerValueField(.scrollWheelEventMomentumPhase)))
+                                event.getIntegerValueField(.scrollWheelEventMomentumPhase),
+                                dt))
         }
         syntheticPostCount += 1
         event.post(tap: .cghidEventTap)
@@ -2846,7 +2981,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         if DebugPan.enabled {
-            DebugPan.log(String(format: "emit gesture axis=%@ internal=%d phase=%d point1=%lld point2=%lld fixed1=%.1f fixed2=%.1f continuous=%lld scrollPhase=%lld momentumPhase=%lld",
+            let dt = takeEmitInterval()
+            DebugPan.log(String(format: "emit gesture mode=%@ axis=%@ internal=%d phase=%d point1=%lld point2=%lld fixed1=%.1f fixed2=%.1f continuous=%lld scrollPhase=%lld momentumPhase=%lld dt=%.2fms",
+                                gestureEmitMode.rawValue,
                                 axis == .horizontal ? "horizontal" : "vertical",
                                 deltaPoints, phase.rawValue,
                                 event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1),
@@ -2855,7 +2992,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                 event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2),
                                 event.getIntegerValueField(.scrollWheelEventIsContinuous),
                                 event.getIntegerValueField(.scrollWheelEventScrollPhase),
-                                event.getIntegerValueField(.scrollWheelEventMomentumPhase)))
+                                event.getIntegerValueField(.scrollWheelEventMomentumPhase),
+                                dt))
         }
         syntheticPostCount += 1
         event.post(tap: .cghidEventTap)
@@ -2865,23 +3003,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if DebugPan.enabled, !firstActionReported, !actions.isEmpty,
            let start = gestureStartTime {
             firstActionReported = true
-            DebugPan.log(String(format: "first action after %.2fms (probe not waited)",
-                                (CACurrentMediaTime() - start) * 1000))
+            DebugPan.log(String(format: "first action after %.2fms (probe not waited) mode=%@",
+                                (CACurrentMediaTime() - start) * 1000,
+                                gestureEmitMode.rawValue))
         }
+        if DebugPan.enabled {
+            let hasEnded = actions.contains {
+                if case .scroll(_, _, .ended) = $0 { return true }
+                return false
+            }
+            let hasBegan = actions.contains {
+                if case .scroll(_, _, .began) = $0 { return true }
+                return false
+            }
+            if hasEnded && hasBegan {
+                DebugPan.log("rebuild-sequence mode=\(gestureEmitMode.rawValue)")
+            }
+        }
+
         for action in actions {
             switch action {
             case .scroll(let axis, let delta, let phase):
                 if phase == .ended {
                     if DebugPan.enabled {
-                        DebugPan.log("action axis=\(axis) delta=\(delta) phase=ended")
+                        DebugPan.log("action mode=\(gestureEmitMode.rawValue) axis=\(axis) delta=\(delta) phase=ended")
                     }
                     resetPanRemainder(axis)
-                    postGesture(axis: axis, deltaPoints: 0, phase: .ended)
+                    if gestureEmitMode == .gesture {
+                        postGesture(axis: axis, deltaPoints: 0, phase: .ended)
+                    }
                     continue
                 }
                 let pixels = accumulatePanPixels(delta, axis: axis)
                 if DebugPan.enabled {
-                    DebugPan.log("action axis=\(axis) delta=\(delta) phase=\(phase) pixels=\(pixels)")
+                    DebugPan.log("action mode=\(gestureEmitMode.rawValue) axis=\(axis) delta=\(delta) phase=\(phase) pixels=\(pixels)")
                 }
                 if phase == .changed && pixels == 0 {
                     if DebugPan.enabled {
@@ -2889,7 +3044,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                     continue
                 }
-                postGesture(axis: axis, deltaPoints: pixels, phase: phase)
+                if gestureEmitMode == .wheelGrid {
+                    if pixels != 0 {
+                        postWheelGrid(axis: axis, deltaPoints: pixels)
+                    }
+                } else {
+                    postGesture(axis: axis, deltaPoints: pixels, phase: phase)
+                }
             }
         }
     }
@@ -2922,7 +3083,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let wasActive = runtime.engine.active
         runtime.engine.cancel()
         runtime.remainder = 0
-        if wasActive && runtime.momentumBegun {
+        if wasActive && runtime.momentumBegun && gestureEmitMode == .gesture {
             postMomentum(axis: axis, deltaPoints: 0, phase: .ended)
         }
         runtime.momentumBegun = false
@@ -3173,6 +3334,7 @@ enum SelfTest {
         testTargetPolicy(&harness)
         testProbeClassification(&harness)
         testFirstActionAndBackfill(&harness)
+        testWheelGrid(&harness)
         testSequenceRebuild(&harness)
         testPanCancelAndReverse(&harness)
         printGlideTable()
@@ -4113,6 +4275,58 @@ enum SelfTest {
         return stats
     }
 
+    private static func testWheelGrid(_ harness: inout Harness) {
+        print("\n[滚轮格] continuous=0 无 phase / 模式裁决 / 惯性 tick")
+
+        guard let v = SyntheticScroll.wheelGridEvent(axis: .vertical, deltaPoints: 12),
+              let h = SyntheticScroll.wheelGridEvent(axis: .horizontal, deltaPoints: 12) else {
+            harness.check(false, "能创建滚轮格事件")
+            return
+        }
+        harness.check(v.getIntegerValueField(.scrollWheelEventIsContinuous) == 0,
+                      "滚轮格 isContinuous=0")
+        harness.check(v.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == 12 &&
+                      v.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1) == 12,
+                      "滚轮格垂直像素 delta")
+        harness.check(v.getIntegerValueField(.scrollWheelEventScrollPhase) == 0 &&
+                      v.getIntegerValueField(.scrollWheelEventMomentumPhase) == 0,
+                      "滚轮格无 phase/momentum")
+        harness.check(h.getIntegerValueField(.scrollWheelEventPointDeltaAxis2) == -12,
+                      "滚轮格水平内部向右 → axis2=-12")
+        harness.check(SyntheticScroll.isMine(v), "滚轮格自识别标记命中")
+
+        harness.check(PassthroughMode.automatic.resolve(probe: .rangeUnknown) == .wheelGrid,
+                      "自动：rangeUnknown → 滚轮格")
+        harness.check(PassthroughMode.automatic.resolve(probe: .both) == .gesture &&
+                      PassthroughMode.automatic.resolve(probe: .horizontalOnly) == .gesture &&
+                      PassthroughMode.automatic.resolve(probe: ScrollProbeResult.none) == .gesture,
+                      "自动：有明确滚动条/none → 手势")
+        harness.check(PassthroughMode.gesture.resolve(probe: .rangeUnknown) == .gesture,
+                      "强制手势覆盖自动")
+        harness.check(PassthroughMode.wheelGrid.resolve(probe: .both) == .wheelGrid,
+                      "强制滚轮格覆盖有滚动条目标")
+
+        var inertia = engine()
+        _ = inertia.start(velocity: 2, axis: .vertical, timestamp: 0)
+        let frames = runUntilStop(&inertia, start: 0, dtMs: 1000.0 / 120.0)
+        let pixels = frames.map { Int($0.delta.rounded()) }.filter { $0 != 0 }
+        harness.check(!pixels.isEmpty &&
+                      zip(pixels, pixels.dropFirst()).allSatisfy { abs($1) <= abs($0) } &&
+                      abs(pixels.last!) < abs(pixels.first!),
+                      "惯性 tick 像素序列衰减",
+                      "\(pixels.prefix(5))…")
+        let events = pixels.compactMap {
+            SyntheticScroll.wheelGridEvent(axis: .vertical, deltaPoints: $0)
+        }
+        harness.check(events.count == pixels.count &&
+                      events.allSatisfy {
+                          $0.getIntegerValueField(.scrollWheelEventIsContinuous) == 0 &&
+                          $0.getIntegerValueField(.scrollWheelEventScrollPhase) == 0 &&
+                          $0.getIntegerValueField(.scrollWheelEventMomentumPhase) == 0
+                      },
+                      "惯性每 tick 都是无 phase 的 wheel 事件")
+    }
+
     private static func testFirstActionAndBackfill(_ harness: inout Harness) {
         print("\n[首帧] 不依赖 probe / 判定期补发 / 缓存 TTL")
 
@@ -4194,52 +4408,100 @@ enum SelfTest {
     }
 
     private static func testSequenceRebuild(_ harness: inout Harness) {
-        print("\n[手势重建] rangeUnknown 周期 ended+began")
+        print("\n[手势重建] rangeUnknown 仅在停顿后重建")
 
-        // 60 帧、每 20ms 一次，持续 1.2s；每 250ms 重建一次。
-        var p = PanMachine(config: PanConfig(sensitivity: 1.0,
-                                              invert: false,
-                                              naturalScrolling: true,
-                                              axisLock: .target))
-        _ = p.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
-        p.applyProbe(.rangeUnknown)
-        var actions: [PanMachine.Action] = []
+        // 连续 1.2s：不重建，一条序列。
+        var continuous = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                        invert: false,
+                                                        naturalScrolling: true,
+                                                        axisLock: .target))
+        _ = continuous.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        continuous.applyProbe(.rangeUnknown)
+        var cActions: [PanMachine.Action] = []
         for i in 1...60 {
-            actions += p.mouseMoved(to: point(100, 100),
-                                    rawDelta: CGSize(width: 0, height: 6),
-                                    timestamp: 1000 + Double(i) * 0.02)
+            cActions += continuous.mouseMoved(to: point(100, 100),
+                                               rawDelta: CGSize(width: 0, height: 6),
+                                               timestamp: 1000 + Double(i) * 0.02)
         }
-        let up = p.mouseUp(button: 3, at: point(100, 100),
-                           rawDelta: .zero, timestamp: 1001.22)
-        var velocity = PanVelocity.zero
-        if case .finish(let upActions, let v) = up {
-            actions += upActions
-            velocity = v
-        } else {
-            harness.check(false, "长手势松手应为 finish")
+        if case .finish(let upActions, _) = continuous.mouseUp(button: 3,
+                                                                 at: point(100, 100),
+                                                                 rawDelta: .zero,
+                                                                 timestamp: 1001.22) {
+            cActions += upActions
         }
+        let cStats = sequenceStats(cActions, axis: .vertical)
+        harness.check(cStats.began == 1 && cStats.ended == 1 &&
+                      cStats.changedWithoutBegin == 0,
+                      "连续 1.2s 不重建，只有一条序列",
+                      "began=\(cStats.began) ended=\(cStats.ended)")
+        harness.check(abs(cStats.total - 360) < 0.0001,
+                      "连续手势总位移守恒",
+                      "total=\(cStats.total) expected=360")
 
-        let stats = sequenceStats(actions, axis: .vertical)
-        harness.check(stats.began > 1 && stats.ended >= stats.began,
-                      "rangeUnknown 长手势出现多次 began/ended",
-                      "began=\(stats.began) ended=\(stats.ended)")
-        harness.check(stats.beganWhileActive == 0,
-                      "每次 began 前没有未结束的旧序列",
-                      "beganWhileActive=\(stats.beganWhileActive)")
-        harness.check(stats.changedWithoutBegin == 0,
-                      "没有无 began 的 changed",
-                      "changedWithoutBegin=\(stats.changedWithoutBegin)")
-        harness.check(abs(stats.total - 360) < 0.0001,
-                      "重建不改变累计位移",
-                      "total=\(stats.total) expected=360")
-        harness.check(stats.lastPhase == .ended,
-                      "松手后最后一条是 ended")
-        harness.check(velocity.vertical != 0 && velocity.horizontal == 0,
-                      "重建不影响松手动量轴")
-        harness.check(p.lockedAxis == nil,
-                      "rangeUnknown 自由模式不改变方向锁定")
+        // 停顿 160ms：下一帧先 ended 再 began；总位移守恒。
+        var paused = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                   invert: false,
+                                                   naturalScrolling: true,
+                                                   axisLock: .target))
+        _ = paused.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        paused.applyProbe(.rangeUnknown)
+        var pActions = paused.mouseMoved(to: point(100, 100),
+                                          rawDelta: CGSize(width: 0, height: 6),
+                                          timestamp: 1000.02)
+        pActions += paused.mouseMoved(to: point(100, 100),
+                                       rawDelta: CGSize(width: 0, height: 6),
+                                       timestamp: 1000.04)
+        pActions += paused.mouseMoved(to: point(100, 100),
+                                       rawDelta: CGSize(width: 0, height: 6),
+                                       timestamp: 1000.20)
+        pActions += paused.mouseMoved(to: point(100, 100),
+                                       rawDelta: CGSize(width: 0, height: 6),
+                                       timestamp: 1000.22)
+        if case .finish(let upActions, _) = paused.mouseUp(button: 3,
+                                                             at: point(100, 100),
+                                                             rawDelta: .zero,
+                                                             timestamp: 1000.24) {
+            pActions += upActions
+        }
+        let pStats = sequenceStats(pActions, axis: .vertical)
+        harness.check(pStats.began == 2 && pStats.ended == 2 &&
+                      pStats.beganWhileActive == 0 &&
+                      pStats.changedWithoutBegin == 0,
+                      "停顿后下一帧重建：ended → began，无无头 changed",
+                      "began=\(pStats.began) ended=\(pStats.ended) bad=\(pStats.changedWithoutBegin)")
+        harness.check(abs(pStats.total - 24) < 0.0001,
+                      "停顿重建不丢累计位移",
+                      "total=\(pStats.total) expected=24")
 
-        // 明确滚动条：长手势只开一条序列，不重建。
+        // 停顿触发时两轴都收尾/重开。
+        var twoAxis = PanMachine(config: PanConfig(sensitivity: 1.0,
+                                                    invert: false,
+                                                    naturalScrolling: true,
+                                                    axisLock: .target))
+        _ = twoAxis.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
+        twoAxis.applyProbe(.rangeUnknown)
+        var tActions: [PanMachine.Action] = []
+        for t in [1000.02, 1000.04, 1000.22, 1000.24] {
+            tActions += twoAxis.mouseMoved(to: point(100, 100),
+                                            rawDelta: CGSize(width: 6, height: 6),
+                                            timestamp: t)
+        }
+        if case .finish(let upActions, _) = twoAxis.mouseUp(button: 3,
+                                                             at: point(100, 100),
+                                                             rawDelta: .zero,
+                                                             timestamp: 1000.26) {
+            tActions += upActions
+        }
+        let th = sequenceStats(tActions, axis: .horizontal)
+        let tv = sequenceStats(tActions, axis: .vertical)
+        harness.check(th.began == 2 && th.ended == 2 &&
+                      th.changedWithoutBegin == 0 &&
+                      tv.began == 2 && tv.ended == 2 &&
+                      tv.changedWithoutBegin == 0,
+                      "停顿重建时两轴都按序列重建",
+                      "h=(\(th.began),\(th.ended)) v=(\(tv.began),\(tv.ended))")
+
+        // 明确滚动条：连续长手势也不重建。
         var plain = PanMachine(config: PanConfig(sensitivity: 1.0,
                                                   invert: false,
                                                   naturalScrolling: true,
@@ -4255,36 +4517,16 @@ enum SelfTest {
         if case .finish(let upActions, _) = plain.mouseUp(button: 3,
                                                            at: point(100, 100),
                                                            rawDelta: .zero,
-                                                           timestamp: 1001.30) {
+                                                           timestamp: 1001.22) {
             plainActions += upActions
         }
         let plainStats = sequenceStats(plainActions, axis: .vertical)
         harness.check(plainStats.began == 1 && plainStats.ended == 1 &&
                       plainStats.changedWithoutBegin == 0,
-                      "both 时整段只有一条 began/changed/ended",
+                      "both 时即使长手势也只有一条序列",
                       "began=\(plainStats.began) ended=\(plainStats.ended)")
 
-        // 两轴都遵守重建。
-        var twoAxis = PanMachine(config: PanConfig(sensitivity: 1.0,
-                                                    invert: false,
-                                                    naturalScrolling: true,
-                                                    axisLock: .target))
-        _ = twoAxis.mouseDown(button: 3, at: point(100, 100), timestamp: 1000)
-        twoAxis.applyProbe(.rangeUnknown)
-        var twoActions: [PanMachine.Action] = []
-        for i in 1...20 {
-            twoActions += twoAxis.mouseMoved(to: point(100, 100),
-                                              rawDelta: CGSize(width: 6, height: 6),
-                                              timestamp: 1000 + Double(i) * 0.02)
-        }
-        let hStats = sequenceStats(twoActions, axis: .horizontal)
-        let vStats = sequenceStats(twoActions, axis: .vertical)
-        harness.check(hStats.began > 1 && hStats.changedWithoutBegin == 0 &&
-                      vStats.began > 1 && vStats.changedWithoutBegin == 0,
-                      "自由两轴都按序列重建",
-                      "h=\(hStats.began) v=\(vStats.began)")
-
-        // 重建不改变已有主导轴锁定。
+        // 停顿重建不改变已存在的主导轴锁定。
         var locked = PanMachine(config: PanConfig(sensitivity: 1.0,
                                                    invert: false,
                                                    naturalScrolling: true,
@@ -4296,13 +4538,14 @@ enum SelfTest {
                               timestamp: 1000.02)
         let lockBefore = locked.lockedAxis
         locked.applyProbe(.rangeUnknown)
-        for i in 1...20 {
-            _ = locked.mouseMoved(to: point(100, 100),
-                                  rawDelta: CGSize(width: 0, height: 6),
-                                  timestamp: 1000.04 + Double(i) * 0.02)
-        }
+        _ = locked.mouseMoved(to: point(100, 100),
+                              rawDelta: CGSize(width: 0, height: 6),
+                              timestamp: 1000.04)
+        _ = locked.mouseMoved(to: point(100, 100),
+                              rawDelta: CGSize(width: 0, height: 6),
+                              timestamp: 1000.20)
         harness.check(lockBefore == .horizontal && locked.lockedAxis == .horizontal,
-                      "重建不改变已锁定的主导轴",
+                      "停顿重建不改变已锁定的主导轴",
                       "before=\(String(describing: lockBefore)) after=\(String(describing: locked.lockedAxis))")
     }
 
