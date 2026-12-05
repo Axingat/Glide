@@ -90,6 +90,8 @@ enum SelfTest {
         testSyntheticZoomNotSwallowed(&harness)
         testCommandScrollShape(&harness)
         testCommandScrollModeGate(&harness)
+        testZoomMenuStructure(&harness)
+        testZoomModePersists(&harness)
         testBundleMetadata(&harness)
         testAsyncLog(&harness)
         testSettingsDomainMigration(&harness)
@@ -612,6 +614,53 @@ enum SelfTest {
                       delegate.lastCommandScrollForTesting?.flags.contains(.maskCommand) == true,
                       "右键按住时产出 ⌘+滚轮并吞原事件",
                       "\(String(describing: delegate.lastCommandScrollForTesting))")
+    }
+
+    private static func testZoomMenuStructure(_ harness: inout Harness) {
+        print("\n[缩放菜单] 两项 / 默认捏合")
+        let delegate = AppDelegate()
+        delegate.trustProbeOverride = { false }
+        let menu = delegate.menuTreeForTesting()
+        guard let zoom = menu.items.first(where: { $0.title == "缩放" }) else {
+            harness.check(false, "顶层含缩放")
+            return
+        }
+        let titles = zoom.submenu?.items.map(\.title) ?? []
+        harness.check(titles == ["捏合", "⌘+滚轮"] && zoom.submenu?.items.count == 2,
+                      "缩放子菜单 2 项：捏合 / ⌘+滚轮",
+                      titles.joined(separator: " / "))
+        harness.check(zoom.submenu?.items.first?.state == .on &&
+                      zoom.submenu?.items.last?.state == .off,
+                      "默认勾选捏合")
+        delegate.setZoomModeForTesting(.commandScroll)
+        harness.check(zoom.submenu?.items.first?.state == .off &&
+                      zoom.submenu?.items.last?.state == .on,
+                      "切换 ⌘+滚轮 后勾选更新")
+    }
+
+    private static func testZoomModePersists(_ harness: inout Harness) {
+        print("\n[缩放设置] 默认 / 持久化 / 旧 JSON 缺键")
+        harness.check(Settings().zoomMode == .pinch,
+                      "默认 zoomMode = pinch")
+        let suite = "local.glide.zoom.selftest.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            harness.check(false, "能创建缩放设置测试域")
+            return
+        }
+        var settings = Settings()
+        settings.zoomMode = .commandScroll
+        let store = SettingsStore(defaults: defaults)
+        store.save(settings)
+        harness.check(SettingsStore(defaults: defaults).load().zoomMode == .commandScroll,
+                      "写读一致")
+
+        let oldJSON = """
+        {"enabled":true,"panSensitivity":1.0,"triggerKind":"mouse",        "triggerButtonNumber":1,"triggerKeyCode":0,"triggerModifiers":0,        "copyPasteEnabled":true}
+        """.data(using: .utf8)!
+        let decoded = try? JSONDecoder().decode(Settings.self, from: oldJSON)
+        harness.check(decoded?.zoomMode == .pinch,
+                      "旧配置缺 zoomMode → 默认 pinch")
+        defaults.removePersistentDomain(forName: suite)
     }
 
     private static func testBundleMetadata(_ harness: inout Harness) {
@@ -1914,28 +1963,29 @@ enum SelfTest {
     }
 
     private static func testMenuAndStorage(_ harness: inout Harness) {
-        print("\n[菜单/存储] 授权项 / 复制粘贴 / 顶层顺序 / 触发键固定项 / 遗留键")
+        print("\n[菜单/存储] 授权项 / 复制粘贴 / 缩放 / 顶层顺序 / 触发键固定项 / 遗留键")
 
         let delegate = AppDelegate()
         delegate.trustProbeOverride = { false }
         let menu = delegate.menuTreeForTesting()
         let visible = menu.items.filter { !$0.isSeparatorItem && !$0.isHidden }
         let titles = visible.map { $0.title }
-        harness.check(titles.count == 7 &&
+        harness.check(titles.count == 8 &&
                       titles[0] == "● 启用" &&
                       titles[1] == "辅助功能授权（未授权，点此请求…）" &&
                       titles[2] == "滚动速度" &&
                       titles[3] == "复制粘贴" &&
-                      titles[4] == "触发键：鼠标右键" &&
-                      titles[5] == "恢复默认" &&
-                      titles[6] == "退出 Glide",
-                      "顶层顺序：启用 / 授权 / 滚动速度 / 复制粘贴 / 触发键",
+                      titles[4] == "缩放" &&
+                      titles[5] == "触发键：鼠标右键" &&
+                      titles[6] == "恢复默认" &&
+                      titles[7] == "退出 Glide",
+                      "顶层顺序：启用 / 授权 / 滚动速度 / 复制粘贴 / 缩放 / 触发键",
                       titles.joined(separator: " / "))
         harness.check(!titles.contains("平移设置") &&
                       !titles.contains("方向反转") &&
                       !titles.contains { $0.contains("轴锁定") },
                       "无平移设置 / 方向反转 / 轴锁定")
-        harness.check(visible.prefix(5).allSatisfy { $0.isEnabled },
+        harness.check(visible.prefix(6).allSatisfy { $0.isEnabled },
                       "顶层无禁用表头")
 
         let speed = visible[2].submenu
@@ -1953,7 +2003,7 @@ enum SelfTest {
                       "复制粘贴：2 项、默认开",
                       copyTitles.joined(separator: " / "))
 
-        let trigger = visible[4]
+        let trigger = visible[5]
         let triggerMenu = trigger.submenu
         let triggerTitles = triggerMenu?.items.map { $0.title } ?? []
         harness.check(triggerMenu?.items.count == 5 &&

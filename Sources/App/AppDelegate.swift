@@ -107,6 +107,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var speedMenu: NSMenu!
     private var copyPasteRootItem: NSMenuItem!
     private var copyPasteMenu: NSMenu!
+    private var zoomRootItem: NSMenuItem!
+    private var zoomMenu: NSMenu!
     private var authItem: NSMenuItem!
     private var panButtonRootItem: NSMenuItem!
     private var panButtonMenu: NSMenu!
@@ -409,6 +411,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         copyPasteRootItem.submenu = copyPasteMenu
         target.addItem(copyPasteRootItem)
 
+        zoomRootItem = NSMenuItem(title: "缩放", action: nil, keyEquivalent: "")
+        zoomMenu = NSMenu(title: "缩放")
+        for mode in ZoomMode.allCases {
+            let title = mode == .pinch ? "捏合" : "⌘+滚轮"
+            let item = NSMenuItem(title: title,
+                                  action: #selector(pickZoomMode(_:)),
+                                  keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            zoomMenu.addItem(item)
+        }
+        zoomRootItem.submenu = zoomMenu
+        target.addItem(zoomRootItem)
+
         panButtonRootItem = NSMenuItem(title: "触发键：\(triggerBinding.displayName)",
                                         action: nil,
                                         keyEquivalent: "")
@@ -450,6 +466,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panButtonRootItem?.title = "触发键：\(triggerBinding.displayName)"
         mark(speedMenu, value: panSensitivity)
         markCopyPaste()
+        markZoomMode()
         rebuildPanButtonMenu()
 
         let tooltip: String
@@ -479,6 +496,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return "复制粘贴（中键粘贴已禁用：触发键=中键）"
         }
         return "复制粘贴"
+    }
+
+    private func markZoomMode() {
+        guard let zoomMenu else { return }
+        for item in zoomMenu.items {
+            guard let raw = item.representedObject as? String,
+                  let mode = ZoomMode(rawValue: raw) else { continue }
+            item.state = mode == settings.zoomMode ? .on : .off
+        }
     }
 
     private func markCopyPaste() {
@@ -536,6 +562,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             destroyTap()
             updateMenu()
         }
+    }
+
+    @objc private func pickZoomMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = ZoomMode(rawValue: raw) else { return }
+        setZoomMode(mode)
     }
 
     @objc private func pickCopyPaste(_ sender: NSMenuItem) {
@@ -626,6 +658,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panSensitivity = ScrollSpeed.defaultValue
         triggerBinding = .defaultBinding
         copyPasteEnabled = true
+        settings.zoomMode = .pinch
         cancelLongPress()
         middlePasteSwallowUp = false
         applyConfig()
