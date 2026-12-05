@@ -258,6 +258,32 @@ enum PassthroughMode: String, CaseIterable {
     }
 }
 
+struct PrewarmPolicy {
+    var attempts: [String: [TimeInterval]] = [:]
+    var lastHoverAppKey: String?
+    var lastHoverAt: TimeInterval = -.infinity
+
+    /// 预热失败/超时也计数，同一 App 30s 内最多 2 次；hover 同一 App 最多 1 次/秒。
+    mutating func allow(appKey: String,
+                        now: TimeInterval,
+                        panActive: Bool,
+                        isHover: Bool) -> Bool {
+        if panActive { return false }
+        if isHover, appKey == lastHoverAppKey, now - lastHoverAt < 1.0 {
+            return false
+        }
+        var recent = (attempts[appKey] ?? []).filter { now - $0 < 30 }
+        guard recent.count < 2 else { return false }
+        recent.append(now)
+        attempts[appKey] = recent
+        if isHover {
+            lastHoverAppKey = appKey
+            lastHoverAt = now
+        }
+        return true
+    }
+}
+
 /// 把累计位移按固定 tick 排空的纯模型；App 的 grid timer 使用同一逻辑。
 struct GridPacer {
     let interval: TimeInterval
@@ -1333,6 +1359,25 @@ enum ScrollProbe {
         return "unknown"
     }
 
+    static func windowCenter(pid: pid_t) -> CGPoint? {
+        if let windows = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] {
+            for info in windows {
+                let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 1
+                let owner = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
+                guard layer == 0, owner == pid,
+                      let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                      let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else {
+                    continue
+                }
+                return CGPoint(x: bounds.midX, y: bounds.midY)
+            }
+        }
+        return nil
+    }
+
     static func cachedResult(forAppKey key: String,
                              now: TimeInterval = CACurrentMediaTime()) -> ScrollProbeResult? {
         cacheLock.lock()
@@ -1994,6 +2039,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var gestureInputVertical = 0.0
     private var gestureEmittedHorizontal = 0.0
     private var gestureEmittedVertical = 0.0
+    private let prewarmQueue = DispatchQueue(label: "local.wheel-inertia.prewarm",
+                                             qos: .utility)
+    private var prewarmPolicy = PrewarmPolicy()
+    private var lastHoverEnqueueTime: CFAbsoluteTime = 0
+    private let panActiveLock = NSLock()
+    private var panActiveSnapshot = false
+    private var activationObserver: NSObjectProtocol?
     private(set) var syntheticPostCount = 0
 
     private var statusItem: NSStatusItem!
@@ -2026,6 +2078,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupStatusItem()
         startPermissionPolling()
         refreshEnvironment(force: true)
+        installPrewarmObservers()
         if DebugPan.enabled {
             let pan = panMachine.config
             DebugPan.log("config enabled=\(enabled) button=\(panButtonNumber) sensitivity=\(panSensitivity) invert=\(panInvert) natural=\(pan.naturalScrolling) axisLock=\(pan.axisLock.rawValue) passthrough=\(passthroughMode.rawValue) clickThreshold=\(pan.clickDistanceThreshold) tap=\(tap != nil) ax=\(AXIsProcessTrusted())")
@@ -2033,6 +2086,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        setPanActiveForPrewarm(false)
+        if let activationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
+        }
+        activationObserver = nil
         buttonCapture.cancel()
         cancelPan()
         stopAllInertia()
@@ -2119,6 +2177,100 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             naturalScrolling: SystemSettings.isNaturalScrolling(),
             axisLock: axisLock
         ).sanitized()
+    }
+
+    // MARK: 缓存预热
+
+    private func setPanActiveForPrewarm(_ active: Bool) {
+        panActiveLock.lock()
+        panActiveSnapshot = active
+        panActiveLock.unlock()
+    }
+
+    private var isPanActiveForPrewarm: Bool {
+        panActiveLock.lock()
+        let active = panActiveSnapshot
+        panActiveLock.unlock()
+        return active
+    }
+
+    private func installPrewarmObservers() {
+        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let self,
+                  let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.processIdentifier != getpid() else { return }
+            self.schedulePrewarmForApp(app, delay: 0.2)
+        }
+
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != getpid() {
+            schedulePrewarmForApp(front, delay: 0.5)
+        }
+    }
+
+    private func schedulePrewarmForApp(_ app: NSRunningApplication, delay: TimeInterval) {
+        let pid = app.processIdentifier
+        let key = "\(pid):\(app.bundleIdentifier ?? "unknown")"
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, !self.panMachine.isActive else { return }
+            self.prewarmQueue.async { [weak self] in
+                self?.prewarmNow(appKey: key, pid: pid, point: nil, isHover: false)
+            }
+        }
+    }
+
+    private func scheduleHoverPrewarm(point: CGPoint) {
+        guard enabled, !panMachine.isActive else { return }
+        let now = CACurrentMediaTime()
+        guard now - lastHoverEnqueueTime >= 0.2 else { return }
+        lastHoverEnqueueTime = now
+        prewarmQueue.async { [weak self] in
+            self?.handleHoverPrewarm(point: point)
+        }
+    }
+
+    private func handleHoverPrewarm(point: CGPoint) {
+        guard !isPanActiveForPrewarm else { return }
+        let key = ScrollProbe.appKey(at: point)
+        let pidString = key.split(separator: ":", maxSplits: 1).first.map(String.init) ?? "0"
+        let pid = pid_t(pidString) ?? 0
+        prewarmNow(appKey: key, pid: pid, point: point, isHover: true)
+    }
+
+    private func prewarmNow(appKey: String,
+                            pid: pid_t,
+                            point: CGPoint?,
+                            isHover: Bool) {
+        guard !isPanActiveForPrewarm else {
+            DebugPan.log("probe prewarm skip pan app=\(appKey)")
+            return
+        }
+        if let cached = ScrollProbe.cachedResult(forAppKey: appKey) {
+            DebugPan.log("probe prewarm app=\(appKey) result=\(cached.title) cache=yes")
+            return
+        }
+        let now = CACurrentMediaTime()
+        guard prewarmPolicy.allow(appKey: appKey, now: now,
+                                  panActive: false, isHover: isHover) else {
+            DebugPan.log("probe prewarm throttled app=\(appKey)")
+            return
+        }
+        guard !isPanActiveForPrewarm else { return }
+        guard let probePoint = point ?? ScrollProbe.windowCenter(pid: pid) else {
+            DebugPan.log("probe prewarm no-window app=\(appKey)")
+            return
+        }
+        let start = CACurrentMediaTime()
+        let report = ScrollProbe.probeSync(point: probePoint)
+        DebugPan.log(String(format: "probe prewarm app=%@ result=%@ elapsed=%.1fms cache=%@ error=%@",
+                            appKey, report.result.title,
+                            (CACurrentMediaTime() - start) * 1000,
+                            report.cacheHit ? "yes" : "no",
+                            report.error ?? "-"))
     }
 
     // MARK: 状态栏与菜单
@@ -2736,6 +2888,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 panDownEvent = event.copy()
                 gestureGeneration += 1
                 let generation = gestureGeneration
+                setPanActiveForPrewarm(true)
                 gestureStartTime = CACurrentMediaTime()
                 lastEmitTime = nil
                 firstActionReported = false
@@ -2809,6 +2962,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                             at: point,
                                             rawDelta: raw,
                                             timestamp: timestamp)
+            setPanActiveForPrewarm(false)
             if DebugPan.enabled {
                 switch result {
                 case .ignored:
@@ -2889,6 +3043,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return nil
 
         case .mouseMoved:
+            scheduleHoverPrewarm(point: point)
             guard panMachine.isActive else { return Unmanaged.passUnretained(event) }
             if DebugPan.enabled {
                 let previous = debugLastPoint ?? point
@@ -3272,6 +3427,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func cancelPan() {
         if DebugPan.enabled, panMachine.isActive { DebugPan.log("cancelPan") }
+        setPanActiveForPrewarm(false)
         panDownEvent = nil
         panHorizontalRemainder = 0
         panVerticalRemainder = 0
@@ -3536,6 +3692,7 @@ enum SelfTest {
         testFirstActionAndBackfill(&harness)
         testGridPacer(&harness)
         testWheelGrid(&harness)
+        testPrewarm(&harness)
         testSequenceRebuild(&harness)
         testPanCancelAndReverse(&harness)
         printGlideTable()
@@ -4474,6 +4631,44 @@ enum SelfTest {
             }
         }
         return stats
+    }
+
+    private static func testPrewarm(_ harness: inout Harness) {
+        print("\n[预热] 缓存命中 / pan active 跳过 / 节流")
+
+        var policy = PrewarmPolicy()
+        harness.check(!policy.allow(appKey: "app:a", now: 0,
+                                     panActive: true, isHover: false),
+                      "pan active 时不发起预热")
+        harness.check(policy.allow(appKey: "app:a", now: 0,
+                                    panActive: false, isHover: true),
+                      "hover 首次允许预热")
+        harness.check(!policy.allow(appKey: "app:a", now: 0.5,
+                                     panActive: false, isHover: true),
+                      "同一 App hover 1s 内节流")
+        harness.check(policy.allow(appKey: "app:a", now: 1.1,
+                                    panActive: false, isHover: true),
+                      "同一 App 超过 1s 再允许")
+        harness.check(!policy.allow(appKey: "app:a", now: 2.2,
+                                     panActive: false, isHover: true),
+                      "同一 App 30s 内最多 2 次")
+        harness.check(policy.allow(appKey: "app:b", now: 2.2,
+                                    panActive: false, isHover: false),
+                      "不同 App 不受影响")
+        harness.check(policy.allow(appKey: "app:a", now: 32,
+                                    panActive: false, isHover: false),
+                      "30s 窗口后恢复一次预算")
+
+        // 预热写入后首次手势直接取缓存；不需要再次 probe。
+        var cache = ProbeCache(ttl: 45)
+        cache.put("app:demo", .rangeUnknown, now: 100)
+        let cached = cache.get("app:demo", now: 120)
+        harness.check(cached == ScrollProbeResult.rangeUnknown &&
+                      ScrollProbe.launchDecision(cachedResult: cached) ==
+                        .cached(ScrollProbeResult.rangeUnknown),
+                      "预热缓存 → 首次手势 cache hit")
+        harness.check(cache.get("app:demo", now: 150) == nil,
+                      "预热缓存 45s 后失效")
     }
 
     private static func testGridPacer(_ harness: inout Harness) {

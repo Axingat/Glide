@@ -107,6 +107,7 @@ defaults write local.wheel-inertia panButtonNumber -int 3
   - 滚轮格由固定 8ms timer 排空累计器；输入事件只累计，第一个输入立即出首 tick，gesture→wheelGrid 切换会把未发位移在第一帧补出，不再重过阈值。
   - 仍然是手势模式时，`none`/`rangeUnknown` **只在停顿后重建**：连续移动不重建；检测到上一帧到本帧 ≥120ms 无位移，下一帧才补 `ended` + 新 `began`，不重置累计位移/方向锁定/惯性。明确滚动条目标不重建。
   - 手势开始先用**同一 App（pid + bundle id）的缓存**立即定策略（TTL 45s）；没有缓存则先按自由两轴立即发，AX 探测在后台，结果只影响后续帧。菜单可手动选“主导轴”或“自由”绕过探测。
+  - App 激活后 200ms、鼠标进入新 App 窗口（同 App 1s 节流）、启动后当前前台 App 各做一次后台预热；同一 App 失败/超时最多 2 次/30s，pan active 时跳过。预热只写缓存，不阻塞事件 tap；日志行 `probe prewarm app=... result=... elapsed=...`。
   - `both` 的 6 pt 判定期只累计不发送；判定完成后用 `.began` 把这 6 pt 按主轴补发，位移不丢。
 
 ## 诊断：侧键平移到底发没发、Finder 收没收到
@@ -120,7 +121,7 @@ pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'; open "Wheel Inertia.ap
 ```
 
 - 首行打印 `ax=` / `post=` / `natural=` / `axisLock=` / `passthrough=` / 平移按键和灵敏度；先确认 `ax=true` 且 `post=true`（没有就去菜单授权；ad-hoc 重建后授权可能失效）。`axisLock=target` 时还会打印 AX 探测结果/耗时/缓存。
-- 每帧 emit 行包含 `mode=gesture|wheelGrid`、axis、delta、连续/phase、`dt=` 帧间隔；另有 `gesture start mode=... entered=1`、`grid tick`、`switch gesture→wheelGrid`、`rebuild-sequence`、首个 action 耗时和 probe 完成耗时。
+- 每帧 emit 行包含 `mode=gesture|wheelGrid`、axis、delta、连续/phase、`dt=` 帧间隔；另有 `gesture start mode=... entered=1`、`grid tick`、`switch gesture→wheelGrid`、`rebuild-sequence`、首个 action 耗时、`probe prewarm ...` 和 probe 完成耗时。
 - gesture momentum 的 0 delta 不再发；低于阈值只补一次 ended，grid 模式完全没有 momentum phase，也不会空转。
 - 拖动时打印光标 `point=(x,y)` 与 `raw=(x,y)`（`kCGMouseEventDeltaX/Y` 原始相对位移）、`action ... pixels=`、实际发出的 `emit gesture ... point1= point2= scrollPhase=`，以及被吞的 `swallow down/up/drag button=`。
 - 在 Finder 列视图末端复现时，日志能直接分开：
