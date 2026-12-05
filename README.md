@@ -8,6 +8,26 @@
 - **普通鼠标滚轮完全不处理**：不拦截、不合成、不加惯性，原样交给系统
 - MIT
 
+## 安装（其他人）
+
+```bash
+# 1. 下载 Glide-1.0.zip 并解压
+# 2. 拖到「应用程序」，首次右键 → 打开（未公证）
+# 3. 系统设置 › 隐私与安全性 › 辅助功能 里勾选 Glide
+```
+
+### Homebrew
+
+```bash
+brew install --cask --no-quarantine <tap>/glide          # 从 tap
+brew install --cask --no-quarantine ./homebrew-glide/Casks/glide.rb   # 本地 cask 文件
+```
+
+- 分发为 **arm64-only、macOS 13+**；Intel 机器不能运行。
+- 当前 cask 的 URL 是占位；发布时替换为真实 `Glide-1.0.zip` 地址。
+- 未公证：安装必须 `--no-quarantine`。
+- 当前 bundle id `local.glide` 仅作本地分发；对外发布前应改成反域名。改 bundle id 等于新 App，辅助功能授权和设置都要重来。
+
 ## 构建与运行
 
 ```sh
