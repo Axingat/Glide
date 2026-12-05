@@ -242,18 +242,18 @@ enum PassthroughMode: String, CaseIterable {
 
     var title: String {
         switch self {
-        case .automatic: return "自动（有滚动条手势，rangeUnknown 滚轮格）"
-        case .gesture: return "手势"
-        case .wheelGrid: return "滚轮格"
+        case .automatic: return "自动（无相位 continuous，默认）"
+        case .gesture: return "手势（相位流，旧行为）"
+        case .wheelGrid: return "滚轮格（无相位 continuous）"
         }
     }
 
+    /// 默认自动对所有探测结果都用无相位 continuous；相位流只在手动选「手势」时开启。
     func resolve(probe: ScrollProbeResult?) -> EmitMode {
         switch self {
         case .gesture: return .gesture
         case .wheelGrid: return .wheelGrid
-        case .automatic:
-            return probe == .rangeUnknown ? .wheelGrid : .gesture
+        case .automatic: return .wheelGrid
         }
     }
 }
@@ -300,7 +300,8 @@ struct GridPacer {
     }
 
     mutating func add(_ horizontal: Double, _ vertical: Double) -> Bool {
-        guard abs(horizontal) + abs(vertical) > 0.0001 else { return false }
+        let magnitude = abs(horizontal) + abs(vertical)
+        guard magnitude.isFinite, magnitude > 0.00001 else { return false }
         pendingHorizontal += horizontal
         pendingVertical += vertical
         if !firstTickSent {
@@ -310,19 +311,12 @@ struct GridPacer {
         return false
     }
 
-    mutating func drain(forceFirst: Bool) -> (horizontal: Int, vertical: Int) {
-        var h = Int(pendingHorizontal.rounded(.towardZero))
-        var v = Int(pendingVertical.rounded(.towardZero))
-        if forceFirst {
-            if h == 0, abs(pendingHorizontal) >= 0.0001 {
-                h = pendingHorizontal > 0 ? 1 : -1
-            }
-            if v == 0, abs(pendingVertical) >= 0.0001 {
-                v = pendingVertical > 0 ? 1 : -1
-            }
-        }
-        pendingHorizontal -= Double(h)
-        pendingVertical -= Double(v)
+    /// 每个 8ms tick 把当前累计量原样交出；亚像素由 fixed 字段承载，不再攒整点。
+    mutating func drain() -> (horizontal: Double, vertical: Double) {
+        let h = pendingHorizontal
+        let v = pendingVertical
+        pendingHorizontal = 0
+        pendingVertical = 0
         return (h, v)
     }
 }
@@ -1155,7 +1149,7 @@ enum SyntheticScroll {
                               deltaPoints: Int,
                               phase: MomentumPhase) -> CGEvent? {
         makeEvent(axis: axis,
-                  deltaPoints: deltaPoints,
+                  deltaPoints: Double(deltaPoints),
                   scrollPhase: 0,
                   momentumPhase: phase.rawValue)
     }
@@ -1164,13 +1158,14 @@ enum SyntheticScroll {
                              deltaPoints: Int,
                              phase: GesturePhase) -> CGEvent? {
         makeEvent(axis: axis,
-                  deltaPoints: deltaPoints,
+                  deltaPoints: Double(deltaPoints),
                   scrollPhase: phase.rawValue,
                   momentumPhase: 0)
     }
 
     /// 滚轮格：continuous=1 + 像素字段，零 phase/momentum（OpenLogi 的无相位 continuous）。
-    static func wheelGridEvent(axis: ScrollAxis, deltaPoints: Int) -> CGEvent? {
+    /// 亚像素由 fixed 承载：point 取整，fixed = points*65536/10。
+    static func wheelGridEvent(axis: ScrollAxis, deltaPoints: Double) -> CGEvent? {
         makeEvent(axis: axis,
                   deltaPoints: deltaPoints,
                   scrollPhase: 0,
@@ -1178,15 +1173,20 @@ enum SyntheticScroll {
                   continuous: true)
     }
 
+    static func wheelGridEvent(axis: ScrollAxis, deltaPoints: Int) -> CGEvent? {
+        wheelGridEvent(axis: axis, deltaPoints: Double(deltaPoints))
+    }
+
     private static func makeEvent(axis: ScrollAxis,
-                                  deltaPoints: Int,
+                                  deltaPoints: Double,
                                   scrollPhase: Int64,
                                   momentumPhase: Int64,
                                   continuous: Bool = true) -> CGEvent? {
         guard let source else { return nil }
-        let clamped = max(min(deltaPoints, maxPixelDelta), -maxPixelDelta)
+        let clamped = max(min(deltaPoints, Double(maxPixelDelta)),
+                          -Double(maxPixelDelta))
         // 内部水平轴「向右为正」；CG axis2 正方向是向左，所以这里取反。
-        let fieldDelta = Int64(axis == .horizontal ? -clamped : clamped)
+        let fieldDelta = axis == .horizontal ? -clamped : clamped
         guard let event = CGEvent(scrollWheelEvent2Source: source,
                                   units: .pixel,
                                   wheelCount: 2,
@@ -1194,20 +1194,23 @@ enum SyntheticScroll {
                                   wheel2: 0,
                                   wheel3: 0) else { return nil }
 
-        let axis1 = axis == .vertical ? fieldDelta : 0
-        let axis2 = axis == .horizontal ? fieldDelta : 0
+        // point 是整数像素，fixed 保留亚像素；line 沿用 point/10。
+        let pointValue = Int64(fieldDelta.rounded(.towardZero))
+        let fixedValue = Int64(fieldDelta * 65536.0 / 10.0)
+        let axis1Point: Int64 = axis == .vertical ? pointValue : 0
+        let axis2Point: Int64 = axis == .horizontal ? pointValue : 0
+        let axis1Fixed: Int64 = axis == .vertical ? fixedValue : 0
+        let axis2Fixed: Int64 = axis == .horizontal ? fixedValue : 0
+        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: continuous ? 1 : 0)
         // OpenLogi 实测写序：先整数行，再 fixed-point，最后 point；
         // point 最后写才是权威值，否则 <10pt 会被 8pt/行量化掉。
-        event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: axis1 / 10)
-        event.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: axis2 / 10)
-        event.setIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1,
-                                   value: axis1 * 65536 / 10)
-        event.setIntegerValueField(.scrollWheelEventFixedPtDeltaAxis2,
-                                   value: axis2 * 65536 / 10)
-        event.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: axis1)
-        event.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: axis2)
+        event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: axis1Point / 10)
+        event.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: axis2Point / 10)
+        event.setIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1, value: axis1Fixed)
+        event.setIntegerValueField(.scrollWheelEventFixedPtDeltaAxis2, value: axis2Fixed)
+        event.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: axis1Point)
+        event.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: axis2Point)
 
-        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: continuous ? 1 : 0)
         event.setIntegerValueField(.scrollWheelEventScrollPhase, value: scrollPhase)
         event.setIntegerValueField(.scrollWheelEventMomentumPhase, value: momentumPhase)
         mark(event)
@@ -2381,7 +2384,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         axisLockRoot.submenu = axisLockMenu
         menu.addItem(axisLockRoot)
 
-        let passthroughRoot = NSMenuItem(title: "穿透模式",
+        let passthroughRoot = NSMenuItem(title: "穿透模式（相位流默认关）",
                                          action: nil,
                                          keyEquivalent: "")
         passthroughMenu = NSMenu(title: "穿透模式")
@@ -2639,6 +2642,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panInvert = PanConfig.defaultInvert
         panButtonNumber = PanButtonMigration.defaultButton
         axisLock = PanConfig.defaultAxisLock
+        passthroughMode = .automatic
         applyConfig()
         persistSettings()
         stopAllInertia()
@@ -3184,13 +3188,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func addGridPending(_ horizontal: Double, _ vertical: Double) {
         let first = gridPacer.add(horizontal, vertical)
-        if first { drainGrid(forceFirst: true) }
+        if first { drainGrid() }
         startGridTimer()
     }
 
-    private func drainGrid(forceFirst: Bool) {
-        let p = gridPacer.drain(forceFirst: forceFirst)
-        guard p.horizontal != 0 || p.vertical != 0 else { return }
+    private func drainGrid() {
+        let p = gridPacer.drain()
+        guard abs(p.horizontal) > 1e-12 || abs(p.vertical) > 1e-12 else { return }
 
         if DebugPan.enabled, !firstActionReported, let start = gestureStartTime {
             firstActionReported = true
@@ -3198,20 +3202,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                 (CACurrentMediaTime() - start) * 1000))
         }
         if DebugPan.enabled {
-            DebugPan.log(String(format: "grid tick forceFirst=%@ emit=(%d,%d) pending=(%.3f,%.3f)",
-                                forceFirst ? "yes" : "no",
+            DebugPan.log(String(format: "grid tick emit=(%.3f,%.3f) pending=(%.3f,%.3f)",
                                 p.horizontal, p.vertical,
                                 gridPacer.pendingHorizontal, gridPacer.pendingVertical))
         }
-        if p.horizontal != 0 { postWheelGrid(axis: .horizontal, deltaPoints: p.horizontal) }
-        if p.vertical != 0 { postWheelGrid(axis: .vertical, deltaPoints: p.vertical) }
+        if abs(p.horizontal) > 1e-12 {
+            postWheelGrid(axis: .horizontal, deltaPoints: p.horizontal)
+        }
+        if abs(p.vertical) > 1e-12 {
+            postWheelGrid(axis: .vertical, deltaPoints: p.vertical)
+        }
     }
 
     private func gridTimerFired() {
         let now = CACurrentMediaTime()
         stepGridAxis(&verticalAxis, axis: .vertical, now: now)
         stepGridAxis(&horizontalAxis, axis: .horizontal, now: now)
-        drainGrid(forceFirst: false)
+        drainGrid()
 
         if !panMachine.isActive &&
             !verticalAxis.engine.active && !horizontalAxis.engine.active &&
@@ -3261,21 +3268,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return interval
     }
 
-    private func postWheelGrid(axis: ScrollAxis, deltaPoints: Int) {
-        guard deltaPoints != 0,
-              let event = SyntheticScroll.wheelGridEvent(axis: axis,
+    private func postWheelGrid(axis: ScrollAxis, deltaPoints: Double) {
+        guard let event = SyntheticScroll.wheelGridEvent(axis: axis,
                                                          deltaPoints: deltaPoints) else {
             return
         }
+        // 无相位事件只有在整数 point 与 fixed 都为 0 时才跳过；亚像素必须发。
+        let point = event.getIntegerValueField(axis == .vertical
+                                               ? .scrollWheelEventPointDeltaAxis1
+                                               : .scrollWheelEventPointDeltaAxis2)
+        let fixed = event.getIntegerValueField(axis == .vertical
+                                               ? .scrollWheelEventFixedPtDeltaAxis1
+                                               : .scrollWheelEventFixedPtDeltaAxis2)
+        guard point != 0 || fixed != 0 else { return }
         let dt = takeEmitInterval()
         if DebugPan.enabled {
-            DebugPan.log(String(format: "emit wheelGrid mode=%@ axis=%@ delta=%d continuous=%lld point1=%lld point2=%lld scrollPhase=%lld momentumPhase=%lld dt=%.2fms",
+            DebugPan.log(String(format: "emit wheelGrid mode=%@ axis=%@ delta=%.3f continuous=%lld point1=%lld point2=%lld fixed1=%lld fixed2=%lld scrollPhase=%lld momentumPhase=%lld dt=%.2fms",
                                 gestureEmitMode.rawValue,
                                 axis == .horizontal ? "horizontal" : "vertical",
                                 deltaPoints,
                                 event.getIntegerValueField(.scrollWheelEventIsContinuous),
                                 event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1),
                                 event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2),
+                                event.getIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1),
+                                event.getIntegerValueField(.scrollWheelEventFixedPtDeltaAxis2),
                                 event.getIntegerValueField(.scrollWheelEventScrollPhase),
                                 event.getIntegerValueField(.scrollWheelEventMomentumPhase),
                                 dt))
@@ -3289,7 +3305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                               phase: MomentumPhase) {
         if gestureEmitMode == .wheelGrid {
             if deltaPoints != 0 {
-                postWheelGrid(axis: axis, deltaPoints: deltaPoints)
+                postWheelGrid(axis: axis, deltaPoints: Double(deltaPoints))
             }
             return
         }
@@ -3301,14 +3317,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if DebugPan.enabled {
             let dt = takeEmitInterval()
-            DebugPan.log(String(format: "emit momentum mode=%@ axis=%@ internal=%d phase=%d point1=%lld point2=%lld fixed1=%.1f fixed2=%.1f continuous=%lld scrollPhase=%lld momentumPhase=%lld dt=%.2fms",
+            DebugPan.log(String(format: "emit momentum mode=%@ axis=%@ internal=%d phase=%d point1=%lld point2=%lld fixed1=%lld fixed2=%lld continuous=%lld scrollPhase=%lld momentumPhase=%lld dt=%.2fms",
                                 gestureEmitMode.rawValue,
                                 axis == .horizontal ? "horizontal" : "vertical",
                                 deltaPoints, phase.rawValue,
                                 event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1),
                                 event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2),
-                                event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1),
-                                event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2),
+                                event.getIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1),
+                                event.getIntegerValueField(.scrollWheelEventFixedPtDeltaAxis2),
                                 event.getIntegerValueField(.scrollWheelEventIsContinuous),
                                 event.getIntegerValueField(.scrollWheelEventScrollPhase),
                                 event.getIntegerValueField(.scrollWheelEventMomentumPhase),
@@ -3329,14 +3345,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if DebugPan.enabled {
             let dt = takeEmitInterval()
-            DebugPan.log(String(format: "emit gesture mode=%@ axis=%@ internal=%d phase=%d point1=%lld point2=%lld fixed1=%.1f fixed2=%.1f continuous=%lld scrollPhase=%lld momentumPhase=%lld dt=%.2fms",
+            DebugPan.log(String(format: "emit gesture mode=%@ axis=%@ internal=%d phase=%d point1=%lld point2=%lld fixed1=%lld fixed2=%lld continuous=%lld scrollPhase=%lld momentumPhase=%lld dt=%.2fms",
                                 gestureEmitMode.rawValue,
                                 axis == .horizontal ? "horizontal" : "vertical",
                                 deltaPoints, phase.rawValue,
                                 event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1),
                                 event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2),
-                                event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1),
-                                event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2),
+                                event.getIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1),
+                                event.getIntegerValueField(.scrollWheelEventFixedPtDeltaAxis2),
                                 event.getIntegerValueField(.scrollWheelEventIsContinuous),
                                 event.getIntegerValueField(.scrollWheelEventScrollPhase),
                                 event.getIntegerValueField(.scrollWheelEventMomentumPhase),
@@ -3393,7 +3409,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 if gestureEmitMode == .wheelGrid {
                     if pixels != 0 {
-                        postWheelGrid(axis: axis, deltaPoints: pixels)
+                        postWheelGrid(axis: axis, deltaPoints: Double(pixels))
                     }
                 } else {
                     postGesture(axis: axis, deltaPoints: pixels, phase: phase)
@@ -4682,38 +4698,38 @@ enum SelfTest {
     }
 
     private static func testGridPacer(_ harness: inout Harness) {
-        print("\n[滚轮格定时] 首帧 / 切换补发 / 守恒 / 8ms")
+        print("\n[滚轮格定时] 8ms / 亚像素 / 守恒")
 
         var pacer = GridPacer(interval: 0.008)
         harness.check(pacer.interval == 0.008,
                       "grid tick 间隔 8ms")
         harness.check(pacer.add(0.4, 0),
                       "第一个输入要求立刻首 tick")
-        let first = pacer.drain(forceFirst: true)
-        harness.check(first.horizontal == 1 && first.vertical == 0,
-                      "首 tick 即使 <1px 也发出 1px",
+        let first = pacer.drain()
+        harness.check(abs(first.horizontal - 0.4) < 1e-9 && first.vertical == 0,
+                      "首 tick 保留亚像素，不抬成 1px",
                       "\(first)")
 
         // 切模式：输入 10、已发 4，剩余 6 在第一帧补发。
         var switching = GridPacer()
         _ = switching.add(10 - 4, 0)
-        let switched = switching.drain(forceFirst: true)
-        harness.check(switched.horizontal == 6,
+        let switched = switching.drain()
+        harness.check(abs(switched.horizontal - 6) < 1e-9,
                       "gesture→wheelGrid 累计位移第一帧发出",
                       "\(switched)")
 
-        // 定时排空：多 tick 后总位移守恒（整数输入）。
+        // 定时排空：多 tick 后总位移守恒（含亚像素）。
         var drain = GridPacer()
-        _ = drain.add(12, -9)
-        var totalH = 0
-        var totalV = 0
+        _ = drain.add(12.4, -9.6)
+        var totalH = 0.0
+        var totalV = 0.0
         for _ in 0..<20 {
-            let p = drain.drain(forceFirst: false)
+            let p = drain.drain()
             totalH += p.horizontal
             totalV += p.vertical
         }
-        harness.check(totalH == 12 && totalV == -9,
-                      "定时器排空总位移守恒",
+        harness.check(abs(totalH - 12.4) < 1e-9 && abs(totalV + 9.6) < 1e-9,
+                      "定时器排空总位移守恒（亚像素）",
                       "h=\(totalH) v=\(totalV)")
 
         // 0/1px 拦截：changed 0 不发；ended 在 begun 时发一次。
@@ -4728,7 +4744,7 @@ enum SelfTest {
     }
 
     private static func testWheelGrid(_ harness: inout Harness) {
-        print("\n[滚轮格] continuous=0 无 phase / 模式裁决 / 惯性 tick")
+        print("\n[滚轮格] continuous=1 / 亚像素 fixed / 默认无相位")
 
         guard let v = SyntheticScroll.wheelGridEvent(axis: .vertical, deltaPoints: 12),
               let h = SyntheticScroll.wheelGridEvent(axis: .horizontal, deltaPoints: 12) else {
@@ -4749,36 +4765,126 @@ enum SelfTest {
                       "滚轮格水平内部向右 → axis2=-12")
         harness.check(SyntheticScroll.isMine(v), "滚轮格自识别标记命中")
 
-        harness.check(PassthroughMode.automatic.resolve(probe: .rangeUnknown) == .wheelGrid,
-                      "自动：rangeUnknown → 滚轮格")
-        harness.check(PassthroughMode.automatic.resolve(probe: .both) == .gesture &&
-                      PassthroughMode.automatic.resolve(probe: .horizontalOnly) == .gesture &&
-                      PassthroughMode.automatic.resolve(probe: ScrollProbeResult.none) == .gesture,
-                      "自动：有明确滚动条/none → 手势")
-        harness.check(PassthroughMode.gesture.resolve(probe: .rangeUnknown) == .gesture,
-                      "强制手势覆盖自动")
-        harness.check(PassthroughMode.wheelGrid.resolve(probe: .both) == .wheelGrid,
-                      "强制滚轮格覆盖有滚动条目标")
+        let subPoints = 0.05 * 8.0
+        harness.check(abs(subPoints - 0.4) < 1e-12,
+                      "v=0.05pt/ms 时每帧 0.4pt")
+        guard let sub = SyntheticScroll.wheelGridEvent(axis: .vertical,
+                                                       deltaPoints: subPoints) else {
+            harness.check(false, "能创建亚像素滚轮格事件")
+            return
+        }
+        harness.check(sub.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == 0 &&
+                      sub.getIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1) == 2621 &&
+                      sub.getIntegerValueField(.scrollWheelEventDeltaAxis1) == 0,
+                      "0.4pt 帧：point=0、fixed=2621、line=0，不丢",
+                      "p=\(sub.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)) f=\(sub.getIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1))")
 
+        let probes: [ScrollProbeResult] = [.none, .rangeUnknown, .both,
+                                           .horizontalOnly, .verticalOnly]
+        harness.check(probes.allSatisfy {
+                          PassthroughMode.automatic.resolve(probe: $0) == .wheelGrid
+                      } && PassthroughMode.automatic.resolve(probe: nil) == .wheelGrid,
+                      "自动：所有 probe（含 none）→ 无相位滚轮格")
+        harness.check(probes.allSatisfy {
+                          PassthroughMode.gesture.resolve(probe: $0) == .gesture
+                      },
+                      "相位开关（手势模式）：所有 probe 保持相位流")
+        harness.check(probes.allSatisfy {
+                          PassthroughMode.wheelGrid.resolve(probe: $0) == .wheelGrid
+                      },
+                      "强制滚轮格：所有 probe 无相位")
+
+        // 相位模式行为保持：began 有 scrollPhase，changed 有 momentumPhase。
+        if let phased = SyntheticScroll.gestureEvent(axis: .vertical,
+                                                      deltaPoints: 12,
+                                                      phase: .began),
+           let momentum = SyntheticScroll.momentumEvent(axis: .vertical,
+                                                         deltaPoints: 12,
+                                                         phase: .changed) {
+            harness.check(phased.getIntegerValueField(.scrollWheelEventScrollPhase) == 1 &&
+                          phased.getIntegerValueField(.scrollWheelEventMomentumPhase) == 0,
+                          "相位开关：gesture began 仍带 phase=1")
+            harness.check(momentum.getIntegerValueField(.scrollWheelEventMomentumPhase) == 2 &&
+                          momentum.getIntegerValueField(.scrollWheelEventScrollPhase) == 0,
+                          "相位开关：momentum changed 仍带 phase=2")
+        }
+
+        // 1s 惯性：固定 8ms 发帧，point+fixed 单调递减，无 >9ms 间隔。
         var inertia = engine()
         _ = inertia.start(velocity: 2, axis: .vertical, timestamp: 0)
-        let frames = runUntilStop(&inertia, start: 0, dtMs: 1000.0 / 120.0)
-        let pixels = frames.map { Int($0.delta.rounded()) }.filter { $0 != 0 }
-        harness.check(!pixels.isEmpty &&
-                      zip(pixels, pixels.dropFirst()).allSatisfy { abs($1) <= abs($0) } &&
-                      abs(pixels.last!) < abs(pixels.first!),
-                      "惯性 tick 像素序列衰减",
-                      "\(pixels.prefix(5))…")
-        let events = pixels.compactMap {
-            SyntheticScroll.wheelGridEvent(axis: .vertical, deltaPoints: $0)
+        var pacer = GridPacer()
+        var emitted = 0
+        var lastAbs = Double.infinity
+        var lastPoint = Int64.max
+        var lastFixed = Int64.max
+        var monotonic = true
+        var pointsMonotonic = true
+        var fixedMonotonic = true
+        var fixedMatches = true
+        var maxIntervalMs = 0.0
+        var previousTime = 0.0
+        for i in 1...125 {
+            let now = Double(i) * 0.008
+            maxIntervalMs = max(maxIntervalMs, (now - previousTime) * 1000)
+            previousTime = now
+            guard let frame = inertia.step(now: now) else { continue }
+            _ = pacer.add(0, frame.delta)
+            let p = pacer.drain()
+            guard abs(p.vertical) > 1e-12,
+                  let event = SyntheticScroll.wheelGridEvent(axis: .vertical,
+                                                             deltaPoints: p.vertical) else {
+                continue
+            }
+            let point = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
+            let fixed = event.getIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1)
+            guard point != 0 || fixed != 0 else { continue }
+            emitted += 1
+            if abs(p.vertical) > lastAbs + 1e-12 { monotonic = false }
+            if point > lastPoint { pointsMonotonic = false }
+            if abs(fixed) > abs(lastFixed) { fixedMonotonic = false }
+            lastAbs = abs(p.vertical)
+            lastPoint = point
+            lastFixed = fixed
+            if abs(Double(fixed) - p.vertical * 65536.0 / 10.0) > 1.0 {
+                fixedMatches = false
+            }
         }
-        harness.check(events.count == pixels.count &&
-                      events.allSatisfy {
-                          $0.getIntegerValueField(.scrollWheelEventIsContinuous) == 1 &&
-                          $0.getIntegerValueField(.scrollWheelEventScrollPhase) == 0 &&
-                          $0.getIntegerValueField(.scrollWheelEventMomentumPhase) == 0
-                      },
-                      "惯性每 tick 都是无 phase 的 wheel 事件")
+        harness.check(abs(emitted - 125) <= 2,
+                      "1s 惯性约 125 帧（±2）", "emitted=\(emitted)")
+        harness.check(maxIntervalMs <= 9.0,
+                      "惯性帧间隔无 >9ms", "max=\(maxIntervalMs)ms")
+        harness.check(monotonic && pointsMonotonic && fixedMonotonic,
+                      "惯性 point/fixed 随速度单调递减")
+        harness.check(fixedMatches,
+                      "每帧 fixed ≈ points*65536/10")
+        harness.check(inertia.active,
+                      "1s 仿真后惯性仍在跑（速度未到阈值）")
+
+        // 末帧：跨阈值前那帧即使 <1pt 也要发；之后不再有帧。
+        var finishing = engine(stop: 0.005)
+        _ = finishing.start(velocity: 0.006, axis: .vertical, timestamp: 0)
+        var finalFrame: InertiaFrame?
+        var ticks = 0
+        while finishing.active && ticks < 100 {
+            ticks += 1
+            if let frame = finishing.step(now: Double(ticks) * 0.008) {
+                finalFrame = frame
+            }
+        }
+        if let final = finalFrame,
+           let event = SyntheticScroll.wheelGridEvent(axis: .vertical,
+                                                      deltaPoints: final.delta) {
+            let point = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
+            let fixed = event.getIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1)
+            harness.check(final.isFinal && abs(final.delta) > 0 &&
+                          (point != 0 || fixed != 0),
+                          "阈值前末帧发完再停（含亚像素）",
+                          "delta=\(final.delta) p=\(point) f=\(fixed)")
+        } else {
+            harness.check(false, "能生成阈值前末帧")
+        }
+        harness.check(finishing.step(now: 2.0) == nil,
+                      "ended 之后不再发惯性帧")
     }
 
     private static func testFirstActionAndBackfill(_ harness: inout Harness) {
