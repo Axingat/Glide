@@ -81,6 +81,7 @@ enum SelfTest {
         testCustomTriggerCapture(&harness)
         testCustomTriggerWindow(&harness)
         testCopyPaste(&harness)
+        testBundleMetadata(&harness)
         testAsyncLog(&harness)
         testSettingsDomainMigration(&harness)
         testAppKeyCache(&harness)
@@ -402,6 +403,25 @@ enum SelfTest {
         harness.check(!backDelegate.isPanActiveForTesting,
                       "后退键松开结束平移")
         backDelegate.resetForTesting()
+    }
+
+    private static func testBundleMetadata(_ harness: inout Harness) {
+        print("\n[打包元数据] Glide.app/Contents/Info.plist")
+        let path = FileManager.default.currentDirectoryPath + "/Glide.app/Contents/Info.plist"
+        guard let info = NSDictionary(contentsOfFile: path) else {
+            harness.check(false, "能读取 Glide.app/Contents/Info.plist")
+            return
+        }
+        harness.check(info["CFBundleShortVersionString"] as? String == "1.0",
+                      "CFBundleShortVersionString = 1.0")
+        harness.check(info["CFBundleVersion"] as? String == "1",
+                      "CFBundleVersion = 1")
+        harness.check(info["CFBundleIdentifier"] as? String == "local.glide",
+                      "CFBundleIdentifier = local.glide")
+        harness.check(info["CFBundleExecutable"] as? String == "Glide",
+                      "CFBundleExecutable = Glide")
+        harness.check(info["LSMinimumSystemVersion"] as? String == "13.0",
+                      "LSMinimumSystemVersion = 13.0")
     }
 
     private static func testAsyncLog(_ harness: inout Harness) {

@@ -2,3 +2,4 @@ Glide.app/
 .DS_Store
 *.o
 .build/
+dist/

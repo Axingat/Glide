@@ -39,11 +39,11 @@ for token in --self-test --probe --debug-buttons --pan-harness SelfTest ProbeCLI
   fi
 done
 echo "生产产物 CLI 符号：0"
-if strings -a "${BIN}" | grep -Fq 'Wheel Inertia'; then
-  echo "ERROR: 生产产物仍含旧产品名 Wheel Inertia" >&2
+if strings -a "${BIN}" | grep -Fq 'Wheel Int'; then
+  echo "ERROR: 生产产物仍含旧产品名" >&2
   exit 1
 fi
-echo "生产产物旧名 Wheel Inertia：0"
+echo "生产产物旧产品名：0"
 
 echo "==> 编译测试/CLI 二进制（全部 Sources，排除 App/main.swift）"
 TEST_SOURCES=$(find Sources -name '*.swift' ! -path 'Sources/App/main.swift' | sort)
@@ -62,11 +62,23 @@ echo "==> 拷贝 Info.plist"
 cp Info.plist "${APP}/Contents/Info.plist"
 plutil -lint "${APP}/Contents/Info.plist"
 
+echo "==> 校验仅 arm64"
+ARCHS=$(lipo -archs "${BIN}")
+if [ "${ARCHS}" != "arm64" ]; then
+  echo "ERROR: 期望 arm64-only，实际架构: ${ARCHS}" >&2
+  exit 1
+fi
+
 echo "==> ad-hoc 签名"
 codesign --force --sign - "${APP}"
 codesign -dv "${APP}" 2>&1
 
+VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)
+BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Info.plist)
 echo ""
 echo "构建完成：$(pwd)/${APP}"
+echo "版本：${VERSION} (build ${BUILD})"
+echo "架构：${ARCHS}"
+lipo -info "${BIN}"
 echo "运行：open \"${APP}\""
 echo "自检：\"${TEST_BIN}\" --self-test"
