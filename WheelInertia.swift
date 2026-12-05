@@ -355,6 +355,38 @@ struct GridPacer {
     }
 }
 
+/// 自由模式次轴死区：|minor| < 20% × |major| 时次轴归零。
+enum FreeAxisDeadzone {
+    static let ratio = 0.2
+
+    static func apply(horizontal: Double,
+                      vertical: Double) -> (horizontal: Double, vertical: Double) {
+        let ah = abs(horizontal)
+        let av = abs(vertical)
+        guard ah > 0.000001, av > 0.000001 else {
+            return (horizontal, vertical)
+        }
+        if ah < av * ratio { return (0, vertical) }
+        if av < ah * ratio { return (horizontal, 0) }
+        return (horizontal, vertical)
+    }
+}
+
+/// 动量初速：拖动末速 + 未发完的拖动积压 / 一帧时长。
+enum MomentumStart {
+    static func initialVelocity(releasePtPerMs: Double,
+                                backlogPoints: Double,
+                                frameInterval: TimeInterval) -> Double {
+        guard frameInterval > 0 else { return releasePtPerMs }
+        // backlog points / (interval 秒) = pt/s；再 /1000 = pt/ms。
+        return releasePtPerMs + backlogPoints / (frameInterval * 1000.0)
+    }
+
+    static func capped(_ velocity: Double, maxPtPerMs: Double) -> Double {
+        min(max(velocity, -maxPtPerMs), maxPtPerMs)
+    }
+}
+
 /// AX 探测出的目标滚动能力。
 enum ScrollProbeResult: String {
     case horizontalOnly
@@ -2079,6 +2111,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var gridPacer = GridPacer()
     private var gridFreeMode = false
     private var gridSelectedAxis: ScrollAxis?
+    private var lastMomentumHorizontal = 0.0
+    private var lastMomentumVertical = 0.0
     private var gestureInputHorizontal = 0.0
     private var gestureInputVertical = 0.0
     private var gestureEmittedHorizontal = 0.0
@@ -2185,6 +2219,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             sensitivity: defaults.double(forKey: Key.panSensitivity),
             invert: panInvert,
             naturalScrolling: SystemSettings.isNaturalScrolling(),
+            maxVelocity: config.maxVelocity * 1000.0,
             axisLock: axisLock
         ).sanitized()
         panSensitivity = pan.sensitivity
@@ -2219,6 +2254,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             sensitivity: panSensitivity,
             invert: panInvert,
             naturalScrolling: SystemSettings.isNaturalScrolling(),
+            maxVelocity: config.maxVelocity * 1000.0,
             axisLock: axisLock
         ).sanitized()
     }
@@ -2944,6 +2980,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 gridPacer = GridPacer()
                 gridFreeMode = false
                 gridSelectedAxis = nil
+                lastMomentumHorizontal = 0
+                lastMomentumVertical = 0
                 gestureInputHorizontal = 0
                 gestureInputVertical = 0
                 gestureEmittedHorizontal = 0
@@ -3060,30 +3098,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         }
                     }
                 }
+
+                var backlogH = 0.0
+                var backlogV = 0.0
                 if gestureEmitMode == .wheelGrid {
                     addGridPending(upInput.0, upInput.1)
+                    if gridFreeMode {
+                        backlogH = gridPacer.pendingHorizontal
+                        backlogV = gridPacer.pendingVertical
+                    } else if let axis = gridSelectedAxis {
+                        if axis == .horizontal {
+                            backlogH = gridPacer.pendingHorizontal
+                        } else {
+                            backlogV = gridPacer.pendingVertical
+                        }
+                    }
+                    // 拖动积压折算进初速，清空队列；动量阶段不再走队列/限速。
+                    gridPacer = GridPacer()
                 } else {
                     postPanActions(actions)
                     recordGestureEmission(actions)
                 }
+
+                var horizontalVelocity = releaseVelocity.horizontal / 1000.0
+                var verticalVelocity = releaseVelocity.vertical / 1000.0
+                if gestureEmitMode == .wheelGrid {
+                    horizontalVelocity = MomentumStart.initialVelocity(
+                        releasePtPerMs: horizontalVelocity,
+                        backlogPoints: backlogH,
+                        frameInterval: gridPacer.interval)
+                    verticalVelocity = MomentumStart.initialVelocity(
+                        releasePtPerMs: verticalVelocity,
+                        backlogPoints: backlogV,
+                        frameInterval: gridPacer.interval)
+                    if gridFreeMode {
+                        let d = FreeAxisDeadzone.apply(horizontal: horizontalVelocity,
+                                                       vertical: verticalVelocity)
+                        horizontalVelocity = d.horizontal
+                        verticalVelocity = d.vertical
+                    } else if gridSelectedAxis == .horizontal {
+                        verticalVelocity = 0
+                    } else if gridSelectedAxis == .vertical {
+                        horizontalVelocity = 0
+                    }
+                    lastMomentumHorizontal = 0
+                    lastMomentumVertical = 0
+                    if DebugPan.enabled {
+                        DebugPan.log(String(format: "momentum start backlog=(%.2f,%.2f) release=(%.1f,%.1f)pt/s v0=(%.3f,%.3f)pt/ms cap=%.3f",
+                                            backlogH, backlogV,
+                                            releaseVelocity.horizontal, releaseVelocity.vertical,
+                                            horizontalVelocity, verticalVelocity,
+                                            horizontalAxis.engine.config.maxVelocity))
+                    }
+                }
+
                 var started = false
                 horizontalAxis.remainder = 0
                 horizontalAxis.momentumBegun = false
-                if horizontalAxis.engine.start(velocity: releaseVelocity.horizontal / 1000.0,
+                if horizontalAxis.engine.start(velocity: horizontalVelocity,
                                                axis: .horizontal,
                                                timestamp: timestamp) {
                     started = true
                 }
                 verticalAxis.remainder = 0
                 verticalAxis.momentumBegun = false
-                if verticalAxis.engine.start(velocity: releaseVelocity.vertical / 1000.0,
+                if verticalAxis.engine.start(velocity: verticalVelocity,
                                              axis: .vertical,
                                              timestamp: timestamp) {
                     started = true
                 }
-                if started {
-                    if gestureEmitMode == .wheelGrid { startGridTimer() }
-                    else { startStepTimer() }
+                if gestureEmitMode == .wheelGrid {
+                    // 让动量首帧也从完整的 8ms 开始，避免首帧 dt 过短破坏单调性。
+                    stopGridTimer()
+                    if started { startGridTimer() }
+                } else if started {
+                    startStepTimer()
                 }
                 return nil
             }
@@ -3308,7 +3397,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func addGridPending(_ horizontal: Double, _ vertical: Double) {
-        let first = gridPacer.add(horizontal, vertical)
+        let input = gridFreeMode
+            ? FreeAxisDeadzone.apply(horizontal: horizontal, vertical: vertical)
+            : (horizontal, vertical)
+        let first = gridPacer.add(input.0, input.1)
         if first { drainGrid() }
         startGridTimer()
     }
@@ -3348,31 +3440,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func gridTimerFired() {
         let now = CACurrentMediaTime()
-        stepGridAxis(&verticalAxis, axis: .vertical, now: now)
-        stepGridAxis(&horizontalAxis, axis: .horizontal, now: now)
+        stepGridMomentum(now: now)
         drainGrid()
 
         if !panMachine.isActive &&
             !verticalAxis.engine.active && !horizontalAxis.engine.active &&
             gridPacer.pendingMagnitude < 0.5 {
             gridPacer = GridPacer()
+            lastMomentumHorizontal = 0
+            lastMomentumVertical = 0
             stopGridTimer()
         }
     }
 
-    private func stepGridAxis(_ runtime: inout AxisRuntime,
-                              axis: ScrollAxis,
-                              now: TimeInterval) {
-        guard let frame = runtime.engine.step(now: now) else { return }
-        switch axis {
-        case .horizontal:
-            _ = gridPacer.add(frame.delta, 0)
-        case .vertical:
-            _ = gridPacer.add(0, frame.delta)
+    /// 动量阶段直接发 v×dt，不走 GridPacer、不受 10pt/tick 限速。
+    private func stepGridMomentum(now: TimeInterval) {
+        let hFrame = horizontalAxis.engine.step(now: now)
+        let vFrame = verticalAxis.engine.step(now: now)
+        var h = hFrame?.delta ?? 0
+        var v = vFrame?.delta ?? 0
+
+        if gridFreeMode {
+            let d = FreeAxisDeadzone.apply(horizontal: h, vertical: v)
+            h = d.horizontal
+            v = d.vertical
+            postGridMomentum(axis: .horizontal, delta: h)
+            postGridMomentum(axis: .vertical, delta: v)
+        } else {
+            guard let axis = gridSelectedAxis else { return }
+            postGridMomentum(axis: axis, delta: axis == .horizontal ? h : v)
         }
-        if frame.isFinal {
-            runtime.remainder = 0
-            runtime.momentumBegun = false
+    }
+
+    /// 松手后距离硬性非递增；定时器抖动导致本帧变大时压回上一帧。
+    private func postGridMomentum(axis: ScrollAxis, delta: Double) {
+        guard abs(delta) > 1e-12 else { return }
+        let previous = axis == .horizontal ? lastMomentumHorizontal : lastMomentumVertical
+        var value = delta
+        if previous > 0, abs(value) > previous {
+            value = value < 0 ? -previous : previous
+        }
+        guard abs(value) > 1e-12 else { return }
+        postWheelGrid(axis: axis, deltaPoints: value)
+        if axis == .horizontal {
+            lastMomentumHorizontal = abs(value)
+        } else {
+            lastMomentumVertical = abs(value)
         }
     }
 
@@ -3596,6 +3709,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stopGridTimer()
         stopAxis(&verticalAxis, axis: .vertical)
         stopAxis(&horizontalAxis, axis: .horizontal)
+        lastMomentumHorizontal = 0
+        lastMomentumVertical = 0
     }
 }
 
@@ -3838,6 +3953,7 @@ enum SelfTest {
         testFirstActionAndBackfill(&harness)
         testGridPacer(&harness)
         testGridAxisPolicy(&harness)
+        testMomentumSemantics(&harness)
         testWheelGrid(&harness)
         testPrewarm(&harness)
         testSequenceRebuild(&harness)
@@ -4961,6 +5077,87 @@ enum SelfTest {
         target.applyProbe(.none)
         harness.check(target.isFreeMotion,
                       "探测 none → 自由双轴")
+    }
+
+    private static func testMomentumSemantics(_ harness: inout Harness) {
+        print("\n[动量] 初速含积压 / 无队列衰减 / free 死区")
+
+        let shake = FreeAxisDeadzone.apply(horizontal: 10, vertical: 100)
+        harness.check(shake.horizontal == 0 && shake.vertical == 100,
+                      "free 抖动 10/100 → 次轴零输出",
+                      "\(shake)")
+        let diagonal = FreeAxisDeadzone.apply(horizontal: 45, vertical: 45)
+        harness.check(diagonal.horizontal == 45 && diagonal.vertical == 45,
+                      "free 真 45° → 两轴都发",
+                      "\(diagonal)")
+
+        harness.check(InertiaConfig().maxVelocity * 1000 == 8000,
+                      "默认初速封顶 8000pt/s")
+        let raw = MomentumStart.initialVelocity(releasePtPerMs: 5,
+                                                backlogPoints: 300,
+                                                frameInterval: 0.008)
+        harness.check(abs(raw - 42.5) < 1e-9,
+                      "backlog=300pt → 初速 +300/8ms = +37.5pt/ms",
+                      "\(raw)")
+        let capped = MomentumStart.capped(raw, maxPtPerMs: 8)
+        harness.check(capped == 8 && capped * 8 <= 8 * 8,
+                      "初速封顶 8000pt/s，首帧 ≤64pt",
+                      "v=\(capped) first=\(capped * 8)")
+
+        var limitEngine = engine(maxVelocity: 8)
+        _ = limitEngine.start(velocity: raw, axis: .vertical, timestamp: 0)
+        if let first = limitEngine.step(now: 0.008) {
+            harness.check(abs(first.delta) <= 64 + 1e-9,
+                          "超积压初速被引擎封顶，首帧不超 64pt",
+                          "first=\(first.delta)")
+        } else {
+            harness.check(false, "封顶引擎能出首帧")
+        }
+
+        // 动量直接发 v×dt，不走队列、不受 10pt/tick 限制。
+        var momentum = engine()
+        _ = momentum.start(velocity: 5, axis: .vertical, timestamp: 0)
+        let frames = runUntilStop(&momentum, start: 0, dtMs: 8)
+        let distances = frames.map { abs($0.delta) }
+        harness.check(!distances.isEmpty && distances[0] > 10,
+                      "动量首帧 >10pt（不受拖动上限）",
+                      "first=\(distances.first ?? 0)")
+        harness.check(zip(distances, distances.dropFirst()).allSatisfy {
+                          $1 <= $0 + 1e-12
+                      },
+                      "动量每帧距离非递增")
+        let total = distances.reduce(0, +)
+        let expected = 5 / -log(standardRate)
+        harness.check(abs(total - expected) / expected < 0.01,
+                      "动量总位移≈v0/(-ln rate)，±1%",
+                      String(format: "%.2f vs %.2f", total, expected))
+        let ratio = pow(standardRate, 8)
+        let ratios = zip(distances, distances.dropFirst()).prefix(10).map { $1 / $0 }
+        harness.check(ratios.allSatisfy { abs($0 - ratio) < 1e-9 },
+                      "相邻帧比值≈rate^8ms（无恒速平台）",
+                      ratios.map { String(format: "%.6f", $0) }.joined(separator: ","))
+        print("     松手后前10帧距离: " +
+              distances.prefix(10).map { String(format: "%.2f", $0) }
+                .joined(separator: ", "))
+
+        // 拖动阶段 5000pt/s：10pt 上限、余量结转、不丢。
+        var drag = GridPacer()
+        var dragSent = 0.0
+        var dragMaxTick = 0.0
+        for _ in 0..<10 {
+            _ = drag.add(40, 0)
+            let p = drag.drain(axis: .horizontal)
+            dragSent += p.horizontal
+            dragMaxTick = max(dragMaxTick, abs(p.horizontal))
+        }
+        for _ in 0..<40 {
+            let p = drag.drain(axis: .horizontal)
+            dragSent += p.horizontal
+            dragMaxTick = max(dragMaxTick, abs(p.horizontal))
+        }
+        harness.check(abs(dragSent - 400) < 1e-9 && dragMaxTick <= 10 + 1e-9,
+                      "拖动 5000pt/s：限速 10pt、总位移 400 不丢",
+                      "sent=\(dragSent) max=\(dragMaxTick)")
     }
 
     private static func testWheelGrid(_ harness: inout Harness) {

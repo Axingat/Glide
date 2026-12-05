@@ -41,7 +41,7 @@ codesign -dv "Wheel Inertia.app"
 ────────────
 平移惯性（侧键拖动）
   手感预设 >        标准 0.998 /ms（默认） / 快速 0.990 /ms
-  最大速度 >        2–16 pt/ms，默认 8
+  最大速度 >        2–16 pt/ms（2000–16000 pt/s），默认 8（8000 pt/s）
   停止阈值 >        1–50 pt/s，默认 5（=0.005 pt/ms）
 ────────────
 侧键平移（按住平移按键 + 拖动）
@@ -104,12 +104,13 @@ defaults write local.wheel-inertia panButtonNumber -int 3
   - `none`（无滚动条、无限画布、自绘滚动）：自由两轴都发，不限制斜移。
   - `rangeUnknown`（有 AXScrollArea 但 AX 没有 scrollbar/range，Orca/Electron 常见）：按自由两轴处理。
   - **默认所有 probe 结果（none / rangeUnknown / both / 单轴）都走无相位滚轮格**：`continuous=1`、`scrollPhase=0` / `momentumPhase=0`；Chromium/Finder/Edge 都按普通滚动处理。只有菜单手动选「手势（相位流）」才走 Began/Changed/Ended。
-  - 滚轮格由固定 **8ms** timer 排空，手前段和惯性都每 8ms 发一帧；输入事件只累计，第一个输入立即出首 tick。
-  - **每轴每 tick 最多 10pt（约 1250pt/s）**，超出部分留在队列下一帧继续发；27pt 会拆成 10 + 10 + 7，不并帧、不丢。
+  - 拖动阶段由固定 **8ms** timer 排空，每轴每 tick 最多 10pt（约 1250pt/s），超出部分结转；27pt 拆成 10 + 10 + 7，不并帧、不丢，第一个输入立即出首 tick。
+  - **松手后动量不走队列、不受 10pt/tick 限制**：每 8ms 直接发 `v × dt`（亚像素交给 fixed），v 单调衰减；松手时把未发完的拖动积压折算进初速（`v0 = 拖动速度 + backlog/8ms`），初速默认封顶 8000pt/s（菜单最大速度可配）。
   - 非自由模式**一帧只发一个轴**；锁定轴的次轴位移直接丢弃不 flush；自由模式（`none`/`rangeUnknown` 或轴锁定=自由）才双轴同帧，并各自限速。切轴日志：`axis switch horizontal→vertical reason=...`。
   - 亚像素用 fixed 承载：每帧 `points` 可不足 1 点，`point` 取整、`fixed = points*65536/10`（16.16 定点）；只有 point 与 fixed 都为 0 且无相位时才跳过。
   - 三个 delta 字段按 OpenLogi 写序写满：整数行 → fixed-point → point，point 最后写保证像素精度；投放用 `.cghidEventTap` + `CGEventSource(stateID: .hidSystemState)`。
-  - 惯性阈值 5 pt/s；跨阈值前那帧即使 <1 点也发完再停，之后不再发。无相位模式没有 ended；手动手势模式保留原 ended 收尾。
+  - 惯性阈值 5 pt/s；跨阈值前那帧即使 <1 点也发完再停，之后不再发；松手后每帧距离强制非递增。无相位模式没有 ended；手动手势模式保留原 ended 收尾。
+  - 自由模式加次轴死区：`|minor| < 20% × |major|` 时次轴发 0；真 45° 斜拖两轴都发。
   - 手势模式（菜单开关）仍保留 `none`/`rangeUnknown` 停顿重建：连续移动不重建；≥120ms 无位移后下一帧补 `ended` + 新 `began`。默认无相位模式不需要重建。
   - 手势开始先用**同一 App（pid + bundle id）的缓存**立即定策略（TTL 45s）；没有缓存则先按自由两轴立即发，AX 探测在后台，结果只影响后续帧。菜单可手动选“主导轴”或“自由”绕过探测。
   - App 激活后 200ms、鼠标进入新 App 窗口（同 App 1s 节流）、启动后当前前台 App 各做一次后台预热；同一 App 失败/超时最多 2 次/30s，pan active 时跳过。预热只写缓存，不阻塞事件 tap；日志行 `probe prewarm app=... result=... elapsed=...`。
@@ -162,7 +163,8 @@ pkill -f 'Wheel Inertia.app/Contents/MacOS/WheelInertia'; open "Wheel Inertia.ap
   - 速度单位 **pt/ms**；指数衰减 `v ← v × rate^dt`，位移 `Δ = v × (rate^dt − 1) / ln(rate)`。
   - 标准 `0.998 /ms` / 快速 `0.990 /ms`；停止阈值默认 `0.005 pt/ms`；封顶默认 `8 pt/ms`。
   - 两个轴互不影响：哪个轴有速度就滑哪个，独立停止。
-  - 轴锁定“按目标/主导轴”时松手只沿当前锁定的轴启动惯性，次轴速度为 0（目标强制单轴时同样）；“自由”时两轴都启动。
+  - 轴锁定“按目标/主导轴”时松手只沿当前锁定的轴启动惯性，次轴速度为 0（目标强制单轴时同样）；“自由”时两轴都启动，但次轴小于主轴 20% 时归零。
+  - 松手初速 = 释放速度 + 未发完 backlog / 8ms，再受“最大速度”封顶；初速到停止阈值前每 8ms 直接按衰减速度发事件，不再经过拖动队列。
 - 定时器只决定发事件节奏（约 120 Hz）；物理用真实 `CACurrentMediaTime` dt，60/120/240 Hz 总位移一致（自测验证）。
 
 参考（平移惯性，到 0.005 pt/ms 停止）：
