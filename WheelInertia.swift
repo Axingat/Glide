@@ -2045,7 +2045,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private enum Key {
         static let enabled = "enabled"
         static let rate = "decelerationRate"
-        static let maxVelocity = "maxVelocity"
+        static let maxVelocity = "momentumMaxVelocity"
         static let stopSpeed = "stopSpeed"          // pt/s，便于人读
         static let panSensitivity = "panSensitivity"
         static let panInvert = "panDirectionInvert"
@@ -2219,7 +2219,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             sensitivity: defaults.double(forKey: Key.panSensitivity),
             invert: panInvert,
             naturalScrolling: SystemSettings.isNaturalScrolling(),
-            maxVelocity: config.maxVelocity * 1000.0,
             axisLock: axisLock
         ).sanitized()
         panSensitivity = pan.sensitivity
@@ -2254,7 +2253,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             sensitivity: panSensitivity,
             invert: panInvert,
             naturalScrolling: SystemSettings.isNaturalScrolling(),
-            maxVelocity: config.maxVelocity * 1000.0,
             axisLock: axisLock
         ).sanitized()
     }
