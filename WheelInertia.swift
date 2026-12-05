@@ -623,12 +623,19 @@ enum KeyNameCatalog {
     ]
 }
 
+enum CustomTriggerWindowText {
+    static let prompt = "请按下任意鼠标键或键盘键…"
+    static let subtitle = "按键实时显示在下方的捕获结果里"
+    static let confirmTitle = "确定 (Enter)"
+    static let cancelTitle = "取消 (Esc)"
+}
+
 /// 自定义触发键窗口的纯状态：捕获第一枚鼠标键或键盘键，确定后生效。
 struct CustomTriggerCaptureModel: Equatable {
     private(set) var pending: TriggerBinding?
 
     var statusText: String {
-        guard let pending else { return "请按下任意鼠标键或键盘键…" }
+        guard let pending else { return CustomTriggerWindowText.prompt }
         return "已捕获：\(pending.displayName)"
     }
 
@@ -669,6 +676,14 @@ struct CustomTriggerCaptureModel: Equatable {
         }
     }
 
+    /// Enter 确定：取出当前结果并清空窗口状态；没有结果时返回 nil。
+    mutating func takeConfirmed() -> TriggerBinding? {
+        let binding = pending
+        pending = nil
+        return binding
+    }
+
+    /// Esc / 取消：只清空，不产生配置。
     mutating func reset() {
         pending = nil
     }
@@ -2261,6 +2276,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         panMachine.config.clickDurationThreshold = duration
     }
 
+    func drainGridForSelfTest() {
+        drainGrid()
+    }
+
     func resetForSelfTest() {
         closeCaptureWindow()
         cancelPan()
@@ -2664,7 +2683,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             NSApp.activate(ignoringOtherApps: true)
             return
         }
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 150),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 190),
                               styleMask: [.titled, .closable],
                               backing: .buffered,
                               defer: false)
@@ -2673,29 +2692,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         window.delegate = self
         window.center()
 
-        let content = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 150))
-        let prompt = NSTextField(labelWithString: "请按下任意鼠标键或键盘键…")
-        prompt.frame = NSRect(x: 24, y: 108, width: 352, height: 20)
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 190))
+        let prompt = NSTextField(labelWithString: CustomTriggerWindowText.prompt)
+        prompt.frame = NSRect(x: 24, y: 148, width: 352, height: 20)
         prompt.font = .systemFont(ofSize: 14, weight: .medium)
         content.addSubview(prompt)
 
+        let subtitle = NSTextField(labelWithString: CustomTriggerWindowText.subtitle)
+        subtitle.frame = NSRect(x: 24, y: 124, width: 352, height: 18)
+        subtitle.font = .systemFont(ofSize: 11)
+        subtitle.textColor = .secondaryLabelColor
+        content.addSubview(subtitle)
+
         let result = NSTextField(labelWithString: captureModel.statusText)
-        result.frame = NSRect(x: 24, y: 76, width: 352, height: 20)
+        result.frame = NSRect(x: 24, y: 88, width: 352, height: 20)
         result.textColor = .secondaryLabelColor
         content.addSubview(result)
         captureResultLabel = result
 
-        let confirm = NSButton(title: "确定", target: self,
+        let confirm = NSButton(title: CustomTriggerWindowText.confirmTitle, target: self,
                                action: #selector(confirmCustomTrigger))
-        confirm.frame = NSRect(x: 214, y: 20, width: 80, height: 30)
+        confirm.frame = NSRect(x: 178, y: 24, width: 104, height: 30)
         confirm.keyEquivalent = "\r"
         confirm.isEnabled = captureModel.pending != nil
         content.addSubview(confirm)
         captureConfirmButton = confirm
 
-        let cancel = NSButton(title: "取消", target: self,
+        let cancel = NSButton(title: CustomTriggerWindowText.cancelTitle, target: self,
                               action: #selector(cancelCustomTrigger))
-        cancel.frame = NSRect(x: 300, y: 20, width: 80, height: 30)
+        cancel.frame = NSRect(x: 290, y: 24, width: 96, height: 30)
         cancel.keyEquivalent = "\u{1b}"
         content.addSubview(cancel)
 
@@ -2712,7 +2737,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     @objc private func confirmCustomTrigger() {
-        guard let binding = captureModel.pending else { return }
+        guard let binding = captureModel.takeConfirmed() else { return }
         closeCaptureWindow()
         applyTriggerBinding(binding)
     }
@@ -2906,14 +2931,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         tap = nil
     }
 
-    func reenableTapAfterSystemDisable() {
-        // tap 被系统临时停用期间可能漏掉 up 事件，先收尾，避免侧键状态卡住。
-        closeCaptureWindow()
-        cancelPan()
-        stopAllInertia()
+    func reenableTapAfterSystemDisable(_ type: CGEventType? = nil) {
+        // 回调内同步重启用，尽量缩小系统禁用期间的事件空洞。
         if let tap {
             CGEvent.tapEnable(tap: tap, enable: true)
         }
+        NSLog("Wheel Inertia: tap disabled type=%@ -> re-enabled synchronously",
+              type.map { String($0.rawValue) } ?? "-")
+        // 禁用期间可能漏掉 up 事件，重启用后立即收尾，避免状态卡住。
+        closeCaptureWindow()
+        cancelPan()
+        stopAllInertia()
     }
 
     // MARK: 事件回调入口
@@ -3148,9 +3176,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         let inside = window.frame.contains(NSEvent.mouseLocation)
 
-        // Esc 始终取消；不把 Esc 当触发键。
+        // Esc 始终取消；Enter 在已有结果时确认，未捕获时无效。
         if event.type == .keyDown, keyCode == 53 {
             closeCaptureWindow()
+            return nil
+        }
+        if event.type == .keyDown, keyCode == 36 || keyCode == 76 {
+            if let binding = captureModel.takeConfirmed() {
+                closeCaptureWindow()
+                applyTriggerBinding(binding)
+            }
             return nil
         }
 
@@ -3283,6 +3318,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
     }
 
+    /// pan 激活期间，任何鼠标移动来源都喂给同一状态机；左键事件本身仍由调用方放行。
+    private func feedActivePan(point: CGPoint,
+                               raw: CGSize,
+                               timestamp: TimeInterval,
+                               label: String) {
+        if DebugPan.enabled {
+            let previous = debugLastPoint ?? point
+            DebugPan.log(String(format: "%@ dx=%.1f dy=%.1f point=(%.1f,%.1f) raw=(%.1f,%.1f)",
+                                label,
+                                point.x - previous.x, point.y - previous.y,
+                                point.x, point.y, raw.width, raw.height))
+            debugLastPoint = point
+        }
+        let input = internalGridDelta(raw)
+        _ = panMachine.mouseMoved(to: point,
+                                  rawDelta: raw,
+                                  timestamp: timestamp)
+        syncGridAxisPolicy(reason: "pan-lock",
+                           incomingHorizontal: input.0,
+                           incomingVertical: input.1)
+        addGridPending(input.0, input.1)
+    }
+
     private func handleMouse(_ event: CGEvent) -> Unmanaged<CGEvent>? {
         guard enabled else { return Unmanaged.passUnretained(event) }
 
@@ -3308,6 +3366,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             }
         }
 
+        // 左键永不拦截：不参与触发、平移、短按重放。
+        if event.type == .leftMouseDown || event.type == .leftMouseUp {
+            DebugPan.log("pass left button event (never intercepted)")
+            return Unmanaged.passUnretained(event)
+        }
+
         // 重放点击刚发出时，即使系统丢掉标记也强制放行，避免“吞掉→再重放”的死循环。
         if (isDown || isUp || isDragged),
            button == panMachine.config.buttonNumber,
@@ -3316,7 +3380,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
 
         switch event.type {
-        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+        case .rightMouseDown, .otherMouseDown:
             guard triggerBinding.kind == .mouse,
                   button == triggerBinding.buttonNumber else {
                 DebugPan.log("pass down button=\(button) (pan=\(panMachine.config.buttonNumber))")
@@ -3339,7 +3403,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             }
             return Unmanaged.passUnretained(event)
 
-        case .leftMouseUp, .rightMouseUp, .otherMouseUp:
+        case .rightMouseUp, .otherMouseUp:
             guard triggerBinding.kind == .mouse,
                   button == triggerBinding.buttonNumber,
                   panMachine.isActive else {
@@ -3360,48 +3424,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                                            timestamp: timestamp)
             return swallow ? nil : Unmanaged.passUnretained(event)
 
-        case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+        case .leftMouseDragged:
+            // 左键拖拽可提供位移，但事件本身必须原样放行。
+            if panMachine.isActive {
+                feedActivePan(point: point, raw: raw,
+                              timestamp: timestamp, label: "left-drag")
+            }
+            return Unmanaged.passUnretained(event)
+
+        case .rightMouseDragged, .otherMouseDragged:
+            // pan 期间接受任何拖拽来源（Chorded/被页面占用的按钮也一样）。
             guard triggerBinding.kind == .mouse,
-                  panMachine.isActive,
-                  button == triggerBinding.buttonNumber else {
+                  panMachine.isActive else {
                 DebugPan.log("pass drag button=\(button) (active=\(panMachine.isActive))")
                 return Unmanaged.passUnretained(event)
             }
-            if DebugPan.enabled {
-                let previous = debugLastPoint ?? point
-                DebugPan.log(String(format: "drag dx=%.1f dy=%.1f point=(%.1f,%.1f) raw=(%.1f,%.1f)",
-                                    point.x - previous.x, point.y - previous.y,
-                                    point.x, point.y, raw.width, raw.height))
-                debugLastPoint = point
-            }
-            let input = internalGridDelta(raw)
-            _ = panMachine.mouseMoved(to: point,
-                                      rawDelta: raw,
-                                      timestamp: timestamp)
-            syncGridAxisPolicy(reason: "pan-lock",
-                               incomingHorizontal: input.0,
-                               incomingVertical: input.1)
-            addGridPending(input.0, input.1)
-            return nil
+            feedActivePan(point: point, raw: raw,
+                          timestamp: timestamp, label: "drag")
+            return button == triggerBinding.buttonNumber
+                ? nil
+                : Unmanaged.passUnretained(event)
 
         case .mouseMoved:
             scheduleHoverPrewarm(point: point)
             guard panMachine.isActive else { return Unmanaged.passUnretained(event) }
-            if DebugPan.enabled {
-                let previous = debugLastPoint ?? point
-                DebugPan.log(String(format: "move dx=%.1f dy=%.1f point=(%.1f,%.1f) raw=(%.1f,%.1f)",
-                                    point.x - previous.x, point.y - previous.y,
-                                    point.x, point.y, raw.width, raw.height))
-                debugLastPoint = point
-            }
-            let input = internalGridDelta(raw)
-            _ = panMachine.mouseMoved(to: point,
-                                      rawDelta: raw,
-                                      timestamp: timestamp)
-            syncGridAxisPolicy(reason: "pan-lock",
-                               incomingHorizontal: input.0,
-                               incomingVertical: input.1)
-            addGridPending(input.0, input.1)
+            feedActivePan(point: point, raw: raw,
+                          timestamp: timestamp, label: "move")
             return Unmanaged.passUnretained(event)
 
         default:
@@ -3669,7 +3717,7 @@ private let eventTapCallback: CGEventTapCallBack = { proxy, type, event, refcon 
          .mouseMoved, .keyDown, .keyUp, .flagsChanged:
         return delegate.handle(event: event)
     case .tapDisabledByTimeout, .tapDisabledByUserInput:
-        delegate.reenableTapAfterSystemDisable()
+        delegate.reenableTapAfterSystemDisable(type)
         return Unmanaged.passUnretained(event)
     default:
         return Unmanaged.passUnretained(event)
@@ -3878,6 +3926,8 @@ enum SelfTest {
         testSyntheticEvent(&harness)
         testPanButtonMigration(&harness)
         testCustomTriggerCapture(&harness)
+        testCustomTriggerWindow(&harness)
+        testLeftClickThenTriggerDrag(&harness)
         testPanTriggerButtons(&harness)
         testPanNaturalDirections(&harness)
         testPanHorizontalInvertAndSensitivity(&harness)
@@ -4000,6 +4050,101 @@ enum SelfTest {
                          mouseCursorPosition: .zero, mouseButton: .center)!
         up.setIntegerValueField(.mouseEventButtonNumber, value: 3)
         harness.check(!model.capture(event: up), "mouseUp 不捕获")
+    }
+
+    private static func testCustomTriggerWindow(_ harness: inout Harness) {
+        print("\n[自定义窗口] 按钮文案 / Enter 确认 / Esc 取消")
+        harness.check(CustomTriggerWindowText.confirmTitle == "确定 (Enter)" &&
+                      CustomTriggerWindowText.cancelTitle == "取消 (Esc)" &&
+                      CustomTriggerWindowText.subtitle == "按键实时显示在下方的捕获结果里",
+                      "按钮标题与副标题")
+
+        var enterModel = CustomTriggerCaptureModel()
+        let button3 = CGEvent(mouseEventSource: nil, mouseType: .otherMouseDown,
+                              mouseCursorPosition: .zero, mouseButton: .center)!
+        button3.setIntegerValueField(.mouseEventButtonNumber, value: 3)
+        _ = enterModel.capture(event: button3)
+        let confirmed = enterModel.takeConfirmed()
+        harness.check(confirmed == TriggerBinding(kind: .mouse, buttonNumber: 3,
+                                                  keyCode: 0, modifiers: 0) &&
+                      enterModel.pending == nil,
+                      "Enter 写配置：确定返回后退键3并清空窗口")
+
+        var emptyEnter = CustomTriggerCaptureModel()
+        harness.check(emptyEnter.takeConfirmed() == nil,
+                      "未捕获时 Enter 无效")
+
+        var escModel = CustomTriggerCaptureModel()
+        _ = escModel.capture(event: button3)
+        escModel.reset()
+        harness.check(escModel.pending == nil,
+                      "Esc 取消：丢弃捕获，不产生配置")
+    }
+
+    private static func testLeftClickThenTriggerDrag(_ harness: inout Harness) {
+        print("\n[回归] 网页左键单击后右键触发 + 混合拖拽来源")
+        let delegate = AppDelegate()
+        delegate.suppressOutputForSelfTest = true
+        delegate.suppressPersistenceForSelfTest = true
+        delegate.setTriggerBindingForSelfTest(.defaultBinding)
+        let point = CGEvent(source: nil)?.location ?? .zero
+
+        func passed(_ result: Unmanaged<CGEvent>?, _ event: CGEvent) -> Bool {
+            result?.toOpaque() == Unmanaged.passUnretained(event).toOpaque()
+        }
+
+        let leftDown = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
+                               mouseCursorPosition: point, mouseButton: .left)!
+        leftDown.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        harness.check(passed(delegate.handle(event: leftDown), leftDown) &&
+                      !delegate.isPanActiveForSelfTest,
+                      "左键 down 原样放行，不进入平移")
+        let leftUp = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp,
+                             mouseCursorPosition: point, mouseButton: .left)!
+        leftUp.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        harness.check(passed(delegate.handle(event: leftUp), leftUp),
+                      "左键 up 原样放行")
+
+        let triggerDown = CGEvent(mouseEventSource: nil, mouseType: .rightMouseDown,
+                                  mouseCursorPosition: point, mouseButton: .right)!
+        triggerDown.setIntegerValueField(.mouseEventButtonNumber, value: 1)
+        harness.check(delegate.handle(event: triggerDown) == nil &&
+                      delegate.isPanActiveForSelfTest,
+                      "单击后右键按下仍进入平移")
+
+        let beforeLeftDrag = delegate.syntheticPostCount
+        let leftDrag = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged,
+                               mouseCursorPosition: CGPoint(x: point.x + 20, y: point.y),
+                               mouseButton: .left)!
+        leftDrag.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        leftDrag.setIntegerValueField(.mouseEventDeltaX, value: 20)
+        leftDrag.setIntegerValueField(.mouseEventDeltaY, value: 0)
+        harness.check(passed(delegate.handle(event: leftDrag), leftDrag) &&
+                      delegate.syntheticPostCount > beforeLeftDrag,
+                      "leftMouseDragged 放行且产生滚动",
+                      "posts=\(delegate.syntheticPostCount - beforeLeftDrag)")
+
+        let beforeOtherDrag = delegate.syntheticPostCount
+        let otherDrag = CGEvent(mouseEventSource: nil, mouseType: .otherMouseDragged,
+                                mouseCursorPosition: CGPoint(x: point.x + 20, y: point.y),
+                                mouseButton: .center)!
+        otherDrag.setIntegerValueField(.mouseEventButtonNumber, value: 4)
+        otherDrag.setIntegerValueField(.mouseEventDeltaX, value: 20)
+        otherDrag.setIntegerValueField(.mouseEventDeltaY, value: 0)
+        let otherDragPassed = passed(delegate.handle(event: otherDrag), otherDrag)
+        delegate.drainGridForSelfTest()
+        harness.check(otherDragPassed &&
+                      delegate.syntheticPostCount > beforeOtherDrag,
+                      "非触发按钮的 otherMouseDragged 也作为位移来源且放行",
+                      "posts=\(delegate.syntheticPostCount - beforeOtherDrag)")
+
+        let triggerUp = CGEvent(mouseEventSource: nil, mouseType: .rightMouseUp,
+                                mouseCursorPosition: point, mouseButton: .right)!
+        triggerUp.setIntegerValueField(.mouseEventButtonNumber, value: 1)
+        _ = delegate.handle(event: triggerUp)
+        harness.check(!delegate.isPanActiveForSelfTest,
+                      "右键松开结束平移")
+        delegate.resetForSelfTest()
     }
 
     private static func testPanTriggerButtons(_ harness: inout Harness) {
