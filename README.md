@@ -20,6 +20,7 @@
 
 ```bash
 brew tap Axingat/glide
+brew trust axingat/glide          # 新版 Homebrew 要求显式信任第三方 tap
 brew install --cask --no-quarantine glide
 ```
 

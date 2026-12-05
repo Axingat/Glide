@@ -9,7 +9,7 @@ cask "glide" do
   desc "按住鼠标键拖动模拟触控板滑动的菜单栏工具"
   homepage "https://github.com/Axingat/Glide"
 
-  depends_on macos: ">= :ventura"
+  depends_on macos: :ventura
 
   app "Glide.app"
 
