@@ -81,6 +81,7 @@ enum SelfTest {
         testCustomTriggerCapture(&harness)
         testCustomTriggerWindow(&harness)
         testCopyPaste(&harness)
+        testGestureZoomEventShape(&harness)
         testBundleMetadata(&harness)
         testAsyncLog(&harness)
         testSettingsDomainMigration(&harness)
@@ -403,6 +404,34 @@ enum SelfTest {
         harness.check(!backDelegate.isPanActiveForTesting,
                       "后退键松开结束平移")
         backDelegate.resetForTesting()
+    }
+
+    private static func testGestureZoomEventShape(_ harness: inout Harness) {
+        print("\n[缩放] 捏合 CGEvent 形状")
+        let magnifications = [0.05, 0.10, 0.15]
+        let phases: [ZoomPhase] = [.began, .changed, .ended]
+        let expectedPhase: [Int64] = [1, 2, 4]
+        let gestureSubtype = CGEventField(rawValue: 0x6E)!
+        let magnificationField = CGEventField(rawValue: 113)!
+        let phaseField = CGEventField(rawValue: 132)!
+        for i in 0..<3 {
+            guard let event = GestureZoom.post(magnification: magnifications[i],
+                                               phase: phases[i]) else {
+                harness.check(false, "\(phases[i]) 能创建事件")
+                continue
+            }
+            harness.check(event.type.rawValue == 29,
+                          "\(phases[i]) type=NSEventTypeGesture(29)")
+            harness.check(event.getIntegerValueField(gestureSubtype) == 0x08,
+                          "\(phases[i]) gestureSubtype=0x08")
+            harness.check(abs(event.getDoubleValueField(magnificationField) -
+                              magnifications[i]) < 1e-6,
+                          "\(phases[i]) magnification 字段")
+            harness.check(event.getIntegerValueField(phaseField) == expectedPhase[i],
+                          "\(phases[i]) phase 字段")
+            harness.check(SyntheticScroll.isMine(event),
+                          "\(phases[i]) 自识别标记")
+        }
     }
 
     private static func testBundleMetadata(_ harness: inout Harness) {
