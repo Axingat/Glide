@@ -18,16 +18,24 @@ enum AxisLockMode: String, CaseIterable {
 /// 把累计位移按固定 tick 排空的纯模型；App 的 grid timer 使用同一逻辑。
 /// 每轴每 tick 最多 maxPerTick；非自由模式只发锁定轴，次轴直接丢弃。
 struct GridPacer {
+    static let maxPointsPerFrame = 48.0
+    static let maxBacklogPoints = 96.0
+
     let interval: TimeInterval
     let maxPerTick: Double
+    let maxBacklog: Double
     private(set) var pendingHorizontal = 0.0
     private(set) var pendingVertical = 0.0
+    private(set) var droppedPoints = 0.0
     private(set) var firstTickSent = false
     private(set) var lastAxis: ScrollAxis?
 
-    init(interval: TimeInterval = 0.008, maxPerTick: Double = 10) {
+    init(interval: TimeInterval = 0.008,
+         maxPerTick: Double = GridPacer.maxPointsPerFrame,
+         maxBacklog: Double = GridPacer.maxBacklogPoints) {
         self.interval = interval
         self.maxPerTick = max(0.1, maxPerTick)
+        self.maxBacklog = max(0, maxBacklog)
     }
 
     var pendingMagnitude: Double {
@@ -55,6 +63,7 @@ struct GridPacer {
             let v = clamped(pendingVertical)
             pendingHorizontal -= h
             pendingVertical -= v
+            trimBacklog()
             return (h, v)
         }
 
@@ -72,17 +81,29 @@ struct GridPacer {
             let h = clamped(pendingHorizontal)
             pendingHorizontal -= h
             pendingVertical = 0
+            trimBacklog()
             return (h, 0)
         case .vertical:
             let v = clamped(pendingVertical)
             pendingVertical -= v
             pendingHorizontal = 0
+            trimBacklog()
             return (0, v)
         }
     }
 
     private func clamped(_ value: Double) -> Double {
         min(max(value, -maxPerTick), maxPerTick)
+    }
+
+    /// 积压超过 2 帧（96pt）时按比例丢弃最旧积压，保证延迟有界。
+    private mutating func trimBacklog() {
+        let total = abs(pendingHorizontal) + abs(pendingVertical)
+        guard total > maxBacklog, total > 0 else { return }
+        let scale = maxBacklog / total
+        pendingHorizontal *= scale
+        pendingVertical *= scale
+        droppedPoints += total - maxBacklog
     }
 }
 

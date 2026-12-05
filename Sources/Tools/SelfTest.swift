@@ -114,6 +114,7 @@ enum SelfTest {
         testProbeClassification(&harness)
         testFirstActionAndBackfill(&harness)
         testGridPacer(&harness)
+        testGridPacerThroughput(&harness)
         testGridAxisPolicy(&harness)
         testMomentumSemantics(&harness)
         testMenuAndStorage(&harness)
@@ -1916,11 +1917,13 @@ enum SelfTest {
     }
 
     private static func testGridPacer(_ harness: inout Harness) {
-        print("\n[滚轮格定时] 8ms / 10pt 限速 / 轴隔离")
+        print("\n[滚轮格定时] 8ms / 48pt 限速 / 96pt 积压 / 轴隔离")
 
         var pacer = GridPacer(interval: 0.008)
-        harness.check(pacer.interval == 0.008 && pacer.maxPerTick == 10,
-                      "grid tick 8ms，每轴上限 10pt")
+        harness.check(pacer.interval == 0.008 &&
+                      pacer.maxPerTick == GridPacer.maxPointsPerFrame &&
+                      pacer.maxBacklog == GridPacer.maxBacklogPoints,
+                      "grid tick 8ms，每轴上限 48pt，积压上限 96pt")
         harness.check(pacer.add(0.4, 0),
                       "第一个输入要求立刻首 tick")
         let first = pacer.drain(axis: .horizontal)
@@ -1936,19 +1939,14 @@ enum SelfTest {
                       "gesture→wheelGrid 累计位移第一帧发出",
                       "\(switched)")
 
-        // 27pt 单帧输入：拆成 10 + 10 + 7，守恒。
-        var split = GridPacer()
-        _ = split.add(27, 0)
-        var splitFrames: [Double] = []
-        for _ in 0..<10 {
-            let p = split.drain(axis: .horizontal)
-            if abs(p.horizontal) > 1e-12 { splitFrames.append(p.horizontal) }
-        }
-        harness.check(splitFrames.count >= 3 &&
-                      splitFrames.allSatisfy { abs($0) <= 10 + 1e-9 } &&
-                      abs(splitFrames.reduce(0, +) - 27) < 1e-9,
-                      "27pt 拆成 ≥3 帧、每帧 ≤10pt、总和守恒",
-                      "\(splitFrames)")
+        // 27pt 单帧输入：一帧发完，不再拆分。
+        var single = GridPacer()
+        _ = single.add(27, 0)
+        let oneFrame = single.drain(axis: .horizontal)
+        harness.check(abs(oneFrame.horizontal - 27) < 1e-9 &&
+                      abs(single.pendingHorizontal) < 1e-9,
+                      "27pt 一帧发完、总和守恒",
+                      "\(oneFrame)")
 
         // 锁定模式：次轴位移直接丢弃，绝不 flush。
         var ghost = GridPacer()
@@ -1961,7 +1959,7 @@ enum SelfTest {
         // 轴切换：旧轴残余丢弃，切换帧只有新轴。
         var switchingAxis = GridPacer()
         _ = switchingAxis.add(25, 0)
-        _ = switchingAxis.drain(axis: .horizontal) // 10, 余 15
+        _ = switchingAxis.drain(axis: .horizontal) // 25, 余 0
         _ = switchingAxis.add(0, 5)
         let switchedAxis = switchingAxis.drain(axis: .vertical)
         harness.check(switchedAxis.horizontal == 0 &&
@@ -1970,22 +1968,17 @@ enum SelfTest {
                       "切轴帧只发新轴，旧轴残余丢弃",
                       "\(switchedAxis) ph=\(switchingAxis.pendingHorizontal)")
 
-        // 自由模式：两轴同帧，各自 ≤10。
+        // 自由模式：27/15 各在单帧上限内，一帧发完。
         var free = GridPacer()
         _ = free.add(27, 15)
         let f1 = free.drain(axis: nil)
-        let f2 = free.drain(axis: nil)
-        let f3 = free.drain(axis: nil)
-        harness.check(abs(f1.horizontal - 10) < 1e-9 &&
-                      abs(f1.vertical - 10) < 1e-9 &&
-                      abs(f2.horizontal - 10) < 1e-9 &&
-                      abs(f2.vertical - 5) < 1e-9 &&
-                      abs(f3.horizontal - 7) < 1e-9 &&
-                      f3.vertical == 0,
-                      "自由模式两轴同帧、各自限速",
-                      "f1=\(f1) f2=\(f2) f3=\(f3)")
+        harness.check(abs(f1.horizontal - 27) < 1e-9 &&
+                      abs(f1.vertical - 15) < 1e-9 &&
+                      free.pendingMagnitude < 1e-9,
+                      "自由模式两轴同帧、单帧上限内不拆",
+                      "\(f1)")
 
-        // 1250pt/s 输入串：每 8ms 一帧，稳定 ≤10pt、≤9ms。
+        // 1250pt/s 输入串：每 8ms 一帧，稳定 ≤48pt、≤9ms。
         var stream = GridPacer()
         var streamFrames = 0
         var streamTotal = 0.0
@@ -2003,8 +1996,60 @@ enum SelfTest {
         }
         harness.check(streamFrames == 125 && abs(streamTotal - 1250) < 1e-9 &&
                       streamMax <= 10 + 1e-9 && streamMaxDt <= 9,
-                      "1250pt/s 连续输入：125 帧、≤10pt、dt≤9ms",
+                      "1250pt/s 连续输入：125 帧、≤48pt、dt≤9ms",
                       "frames=\(streamFrames) total=\(streamTotal)")
+    }
+
+    private static func testGridPacerThroughput(_ harness: inout Harness) {
+        print("\n[拖动吞吐] 2000/4000/6000/8000 pt/s + 积压上限")
+        func simulate(rate: Double, frames: Int = 500) -> (output: Double, backlog: Double, maxFrame: Double, dropped: Double) {
+            var pacer = GridPacer()
+            let input = rate * pacer.interval
+            var sent = 0.0
+            var maxFrame = 0.0
+            for _ in 0..<frames {
+                _ = pacer.add(0, input)
+                let out = abs(pacer.drain(axis: .vertical).vertical)
+                sent += out
+                maxFrame = max(maxFrame, out)
+            }
+            return (sent / (Double(frames) * pacer.interval),
+                    pacer.pendingMagnitude,
+                    maxFrame,
+                    pacer.droppedPoints)
+        }
+        for rate in [2000.0, 4000.0, 6000.0] {
+            let m = simulate(rate: rate)
+            harness.check(abs(m.output - rate) / rate < 0.02 &&
+                          m.backlog < 0.001 &&
+                          m.dropped == 0,
+                          "\(Int(rate)) pt/s 稳态：输出≈输入、pending=0",
+                          String(format: "out=%.0f backlog=%.3f", m.output, m.backlog))
+        }
+        let fast = simulate(rate: 8000)
+        harness.check(fast.backlog <= GridPacer.maxBacklogPoints + 1e-9 &&
+                      fast.maxFrame <= GridPacer.maxPointsPerFrame + 1e-9 &&
+                      fast.dropped > 0,
+                      "8000 pt/s：pending≤96、每帧≤48、有丢弃计数",
+                      String(format: "out=%.0f backlog=%.1f max=%.1f dropped=%.1f",
+                             fast.output, fast.backlog, fast.maxFrame, fast.dropped))
+
+        var burst = GridPacer()
+        _ = burst.add(0, 100)
+        let frames = [burst.drain(axis: .vertical).vertical,
+                      burst.drain(axis: .vertical).vertical,
+                      burst.drain(axis: .vertical).vertical]
+        harness.check(frames == [48, 48, 4] &&
+                      abs(frames.reduce(0, +) - 100) < 1e-9,
+                      "100pt 大跳拆成 48+48+4，守恒",
+                      "\(frames)")
+
+        var single = GridPacer()
+        _ = single.add(0, 27)
+        let one = single.drain(axis: .vertical).vertical
+        harness.check(abs(one - 27) < 1e-9 && single.pendingMagnitude < 1e-9,
+                      "27pt 单帧事件一帧发完，不再拆分",
+                      "frame=\(one)")
     }
 
     private static func testGridAxisPolicy(_ harness: inout Harness) {
@@ -2094,7 +2139,7 @@ enum SelfTest {
               distances.prefix(10).map { String(format: "%.2f", $0) }
                 .joined(separator: ", "))
 
-        // 拖动阶段 5000pt/s：10pt 上限、余量结转、不丢。
+        // 拖动阶段 5000pt/s：单帧 40pt（≤48），余量结转、不丢。
         var drag = GridPacer()
         var dragSent = 0.0
         var dragMaxTick = 0.0
@@ -2109,8 +2154,8 @@ enum SelfTest {
             dragSent += p.horizontal
             dragMaxTick = max(dragMaxTick, abs(p.horizontal))
         }
-        harness.check(abs(dragSent - 400) < 1e-9 && dragMaxTick <= 10 + 1e-9,
-                      "拖动 5000pt/s：限速 10pt、总位移 400 不丢",
+        harness.check(abs(dragSent - 400) < 1e-9 && dragMaxTick <= 48 + 1e-9,
+                      "拖动 5000pt/s：单帧 40pt、总位移 400 不丢",
                       "sent=\(dragSent) max=\(dragMaxTick)")
     }
 
@@ -2263,8 +2308,9 @@ enum SelfTest {
                       c.stopThreshold == 0.005 &&
                       c.maxVelocity * 1000 == 8000,
                       "写死 rate/threshold/maxVelocity")
-        harness.check(GridPacer().maxPerTick == 10,
-                      "拖动上限 10pt")
+        harness.check(GridPacer().maxPerTick == 48 &&
+                      GridPacer().maxBacklog == 96,
+                      "拖动上限 48pt、积压 96pt")
     }
 
     private static func testKeyboardAndCapture(_ harness: inout Harness) {

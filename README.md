@@ -90,7 +90,7 @@ Sources/Tools/    CLI / PanHarness / SelfTest（不进入 .app）
 - 「触发键」前四项固定为鼠标右键/中键/后退/前进；「自定义…」打开捕获窗口，支持鼠标 0..31 与键盘 keyCode+修饰键（含纯修饰键）。
 - 「复制粘贴」默认开：长按左键复制、单击中键粘贴；触发键设为中键时自动禁用中键粘贴并在菜单提示冲突。
 - 「缩放」默认捏合：按住右键滚轮 → 私有捏合手势；切到「⌘+滚轮」为公开 API 退路。
-- 手感参数写死：`rate=0.998/ms`、停止阈值 `0.005pt/ms`、动量封顶 `8000pt/s`、拖动每轴每 tick 10pt，不再暴露菜单。
+- 手感参数写死：`rate=0.998/ms`、停止阈值 `0.005pt/ms`、动量封顶 `8000pt/s`、拖动每轴每 tick 48pt、积压上限 96pt，不再暴露菜单。
 - 设置保存在 `UserDefaults` 域 `local.glide`。首次启动若新域无配置，会从旧域 `local.wheel-inertia` 只读迁移一次并置 `migratedFromWheelInertia=true`；旧域保留，不删除。
 
 ## 触发键
@@ -154,8 +154,8 @@ Sources/Tools/    CLI / PanHarness / SelfTest（不进入 .app）
   - `none`（无滚动条、无限画布、自绘滚动）：自由两轴都发，不限制斜移。
   - `rangeUnknown`（有 AXScrollArea 但 AX 没有 scrollbar/range，Orca/Electron 常见）：按自由两轴处理。
   - **发送只有一条路径**：`continuous=1`、不写 scroll/momentum phase 字段、8ms、像素 point + fixed；只有无相位一条发送路径。
-  - 拖动阶段由固定 **8ms** timer 排空，每轴每 tick 最多 10pt（约 1250pt/s），超出部分结转；27pt 拆成 10 + 10 + 7，不并帧、不丢，第一个输入立即出首 tick。
-  - **松手后动量不走队列、不受 10pt/tick 限制**：每 8ms 直接发 `v × dt`（亚像素交给 fixed），v 单调衰减；松手时把未发完的拖动积压折算进初速（`v0 = 拖动速度 + backlog/8ms`），初速固定封顶 8000pt/s。
+  - 拖动阶段由固定 **8ms** timer 排空，每轴每 tick 最多 **48pt**（约 6000pt/s）；积压上限 **96pt（2 帧）**，超出按比例丢弃并记 `pan clamp dropped=N`。单帧不拆分，27pt 输入一帧发完；一次性 100pt 大跳按 48 + 48 + 4 三帧守恒。
+  - **松手后动量不走队列、不受 48pt/tick 限制**：每 8ms 直接发 `v × dt`（亚像素交给 fixed），v 单调衰减；松手时把未发完的拖动积压折算进初速（`v0 = 拖动速度 + backlog/8ms`），初速固定封顶 8000pt/s。
   - 非自由模式**一帧只发一个轴**；锁定轴的次轴位移直接丢弃不 flush；`none`/`rangeUnknown` 才双轴同帧，并各自限速。切轴日志：`axis switch horizontal→vertical reason=...`。
   - 亚像素用 fixed 承载：每帧 `points` 可不足 1 点，`point` 取整、`fixed = points*65536/10`（16.16 定点）；只有 point 与 fixed 都为 0 时才跳过。
   - 三个 delta 字段按 OpenLogi 写序写满：整数行 → fixed-point → point，point 最后写保证像素精度；投放用 `.cghidEventTap` + `CGEventSource(stateID: .hidSystemState)`。
@@ -205,7 +205,7 @@ tail -f /tmp/glide-debug-pan.log
 ## 物理模型（只作用于平移）
 
 - 发送只有一条路径：`continuous=1`、不写 scroll/momentum phase 字段，8ms 一帧；不再发送任何手势相位。
-- 拖动阶段：每轴每 tick 最多 10pt，余量结转；亚像素用 `fixed=points*65536/10`，`point` 取整。
+- 拖动阶段：每轴每 tick 最多 48pt、积压上限 96pt，余量结转；亚像素用 `fixed=points*65536/10`，`point` 取整。
 - 松手时每个轴各自启动 `InertiaEngine`：
   - 速度单位 **pt/ms**；指数衰减 `v ← v × rate^dt`，位移 `Δ = v × (rate^dt − 1) / ln(rate)`。
   - 固定 `rate=0.998/ms`、停止阈值 `0.005 pt/ms`、封顶 `8 pt/ms`。

@@ -87,6 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var gestureGeneration = 0
     private var gridTimer: Timer?
     private var gridPacer = GridPacer()
+    private var lastGridDropped = 0.0
     private var gridFreeMode = false
     private var gridSelectedAxis: ScrollAxis?
     private var lastMomentumHorizontal = 0.0
@@ -930,6 +931,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let generation = gestureGeneration
         setPanActiveForPrewarm(true)
         gridPacer = GridPacer()
+        lastGridDropped = 0
         gridFreeMode = false
         gridSelectedAxis = nil
         lastMomentumHorizontal = 0
@@ -1614,6 +1616,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             axis = selected
         }
         let p = gridPacer.drain(axis: axis)
+        if gridPacer.droppedPoints > lastGridDropped {
+            let dropped = Int((gridPacer.droppedPoints - lastGridDropped).rounded())
+            DebugPan.log("pan clamp dropped=\(dropped)")
+            lastGridDropped = gridPacer.droppedPoints
+        }
         guard abs(p.horizontal) > 1e-12 || abs(p.vertical) > 1e-12 else { return }
 
         if abs(p.horizontal) > 1e-12 {
