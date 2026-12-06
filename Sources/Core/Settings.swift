@@ -78,6 +78,7 @@ struct Settings: Codable, Equatable {
     static let obsoleteKeys = [
         "speedMultiplier", "decay", "stopThreshold",
         "backButtonNumber", "panReverse", "maxVelocity",
+        "collapseSelection",
     ]
 
     static let migratedKeys = [

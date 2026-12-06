@@ -84,6 +84,7 @@ enum SelfTest {
         testPasteChords(&harness)
         testMiddleClickPassesThrough(&harness)
         testCopyPasteFeedback(&harness)
+        testCopyPasteMenuAndSettings(&harness)
         testGestureZoomEventShape(&harness)
         testZoomAccumulation(&harness)
         testZoomFrameCap(&harness)
@@ -559,6 +560,60 @@ enum SelfTest {
         harness.check(failFlashes == [.failure] && failTicks == 0,
                       "空选区 → 图标闪失败一次、无触觉",
                       "flash=\(failFlashes) ticks=\(failTicks)")
+    }
+
+    private static func testCopyPasteMenuAndSettings(_ harness: inout Harness) {
+        print("\n[复制粘贴] 菜单收敛 / 设置持久化 / 旧折叠键")
+
+        let delegate = AppDelegate()
+        delegate.trustProbeOverride = { false }
+        let menu = delegate.menuTreeForTesting()
+        let roots = menu.items.filter { $0.title == "复制粘贴" }
+        let submenu = roots.first?.submenu
+        let subTitles = submenu?.items.map(\.title) ?? []
+        harness.check(roots.count == 1 &&
+                      subTitles == ["开", "关"] &&
+                      !subTitles.contains { $0.contains("折叠") },
+                      "复制粘贴：仅开/关，无折叠选区",
+                      subTitles.joined(separator: " / "))
+
+        delegate.setTriggerBindingForTesting(
+            TriggerBinding(kind: .mouse, buttonNumber: 2, keyCode: 0, modifiers: 0))
+        harness.check(roots.first?.title == "复制粘贴" &&
+                      roots.first?.submenu?.items.count == 2,
+                      "触发键=中键不再提示中键粘贴")
+        delegate.setTriggerBindingForTesting(.defaultBinding)
+
+        let suite = "local.glide.selftest.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            harness.check(false, "能创建测试 UserDefaults")
+            return
+        }
+        var settings = Settings()
+        settings.copyPasteEnabled = false
+        if let data = try? JSONEncoder().encode(settings) {
+            defaults.set(data, forKey: SettingsStore.storageKey)
+        }
+        harness.check(!SettingsStore(defaults: defaults).load().copyPasteEnabled,
+                      "复制粘贴开关持久化")
+        defaults.removePersistentDomain(forName: suite)
+
+        let legacyJSON = #"{"enabled":true,"copyPasteEnabled":false,"collapseSelection":true}"#
+        let decoded = try? JSONDecoder().decode(Settings.self,
+                                                from: Data(legacyJSON.utf8))
+        harness.check(decoded?.copyPasteEnabled == false,
+                      "旧 JSON 的 collapseSelection 被忽略且不报错")
+
+        let legacySuite = "local.glide.selftest.\(UUID().uuidString)"
+        guard let legacyDefaults = UserDefaults(suiteName: legacySuite) else {
+            harness.check(false, "能创建旧键测试 UserDefaults")
+            return
+        }
+        legacyDefaults.set(true, forKey: "collapseSelection")
+        _ = SettingsStore(defaults: legacyDefaults).load()
+        harness.check(legacyDefaults.object(forKey: "collapseSelection") == nil,
+                      "迁移删除 collapseSelection 旧键")
+        legacyDefaults.removePersistentDomain(forName: legacySuite)
     }
 
     private static func testGestureZoomEventShape(_ harness: inout Harness) {
@@ -2351,12 +2406,13 @@ enum SelfTest {
                       "菜单标题默认鼠标右键")
         delegate.setTriggerBindingForTesting(
             TriggerBinding(kind: .mouse, buttonNumber: 2, keyCode: 0, modifiers: 0))
-        harness.check(copyPaste.title.contains("中键粘贴已禁用") &&
+        harness.check(copyPaste.title == "复制粘贴" &&
                       copyPaste.submenu?.items.count == 2,
-                      "触发键=中键：复制粘贴菜单提示冲突")
+                      "触发键=中键：标题不变、仍只有开/关")
         delegate.setTriggerBindingForTesting(.defaultBinding)
-        harness.check(!copyPaste.title.contains("中键粘贴已禁用"),
-                      "恢复右键后冲突提示消失")
+        harness.check(copyPaste.title == "复制粘贴" &&
+                      !(copyPaste.submenu?.items.contains { $0.title.contains("折叠") } ?? true),
+                      "标题稳定，且无折叠项")
         harness.check(!triggerTitles.contains("鼠标左键") &&
                       !triggerTitles.contains { $0.contains("按下") },
                       "不再枚举左键/旧捕获入口")

@@ -484,7 +484,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menuRefreshCountForTesting += 1
         toggleMenuItem.title = MenuLayout.toggleTitle(enabled: enabled)
         authItem?.isHidden = trusted
-        copyPasteRootItem?.title = copyPasteMenuTitle
         panButtonRootItem?.title = "触发键：\(triggerBinding.displayName)"
         mark(speedMenu, value: panSensitivity)
         markCopyPaste()
@@ -512,13 +511,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let number = item.representedObject as? NSNumber else { continue }
             item.state = abs(number.doubleValue - value) < 0.000001 ? .on : .off
         }
-    }
-
-    private var copyPasteMenuTitle: String {
-        if triggerBinding.kind == .mouse && triggerBinding.buttonNumber == 2 {
-            return "复制粘贴（中键粘贴已禁用：触发键=中键）"
-        }
-        return "复制粘贴"
     }
 
     private func markZoomMode() {
