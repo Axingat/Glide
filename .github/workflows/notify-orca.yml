@@ -1,47 +1,60 @@
 name: notify-orca
-# 通知 Orca：新 issue / 给 issue 打 bot/implement / issue 里出现 /run 指令。
-# 需要仓库 secret：ORCA_TASK_WEBHOOK = Orca 自动化卡片上的 webhook URL。
+# 通知 Orca：新 issue / 打 bot/implement / issue 评论含 /run（新建或编辑都算）。
+# 需要仓库 secret：ORCA_TASK_WEBHOOK。
 on:
   issues:
     types: [opened, labeled]
   issue_comment:
-    types: [created]
+    types: [created, edited]
 
 permissions:
   issues: read
 
 jobs:
   notify:
-    if: >-
-      (github.event_name == 'issues' && github.event.action == 'opened' && contains(github.event.issue.labels.*.name, 'bot/implement')) ||
-      (github.event_name == 'issues' && github.event.action == 'labeled' && github.event.label.name == 'bot/implement') ||
-      (github.event_name == 'issue_comment' && contains(github.event.comment.body, '/run'))
     runs-on: ubuntu-latest
     steps:
-      - name: POST to Orca
+      - name: Decide and POST
         env:
           ORCA_URL: ${{ secrets.ORCA_TASK_WEBHOOK }}
           KIND: ${{ github.event_name }}
           ACTION: ${{ github.event.action }}
+          LABELS: ${{ join(github.event.issue.labels.*.name, ',') }}
+          NEW_LABEL: ${{ github.event.label.name }}
+          COMMENT: ${{ github.event.comment.body }}
+          COMMENT_USER_TYPE: ${{ github.event.comment.user.type }}
           REPO: ${{ github.repository }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
           ISSUE_TITLE: ${{ github.event.issue.title }}
           ISSUE_BODY: ${{ github.event.issue.body }}
-          COMMENT_BODY: ${{ github.event.comment.body }}
         run: |
-          if [ -z "$ORCA_URL" ]; then
+          set -eu
+          want=0
+          reason=""
+          if [ "$KIND" = "issues" ] && [ "$ACTION" = "opened" ]; then
+            case ",$LABELS," in *",bot/implement,"*) want=1;; esac
+            reason="opened labels=$LABELS"
+          elif [ "$KIND" = "issues" ] && [ "$ACTION" = "labeled" ]; then
+            [ "$NEW_LABEL" = "bot/implement" ] && want=1
+            reason="labeled $NEW_LABEL"
+          elif [ "$KIND" = "issue_comment" ]; then
+            case "$COMMENT" in *"/run"*) want=1;; esac
+            [ "$COMMENT_USER_TYPE" = "Bot" ] && want=0
+            reason="comment by $COMMENT_USER_TYPE /run=$(case "$COMMENT" in *"/run"*) echo yes;; *) echo no;; esac)"
+          fi
+          echo "kind=$KIND action=$ACTION want=$want ($reason)"
+          if [ "$want" != "1" ]; then
+            echo "跳过：条件不满足"
+            exit 0
+          fi
+          if [ -z "${ORCA_URL:-}" ]; then
             echo "ORCA_TASK_WEBHOOK 未设置，跳过"
             exit 0
           fi
           payload=$(jq -n \
-            --arg repo "$REPO" \
-            --arg kind "$KIND" \
-            --arg action "$ACTION" \
-            --argjson number "$ISSUE_NUMBER" \
-            --arg title "$ISSUE_TITLE" \
-            --arg body "$ISSUE_BODY" \
-            --arg comment "$COMMENT_BODY" \
+            --arg repo "$REPO" --arg kind "$KIND" --arg action "$ACTION" \
+            --argjson number "$ISSUE_NUMBER" --arg title "$ISSUE_TITLE" \
+            --arg body "$ISSUE_BODY" --arg comment "$COMMENT" \
             '{repo:$repo, kind:$kind, action:$action,
-              issue:{number:$number, title:$title, body:$body},
-              comment:$comment}')
+              issue:{number:$number, title:$title, body:$body}, comment:$comment}')
           curl -fsS -X POST -H 'Content-Type: application/json' --data "$payload" "$ORCA_URL"
