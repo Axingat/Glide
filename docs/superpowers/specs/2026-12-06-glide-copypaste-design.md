@@ -8,7 +8,7 @@
 
 - 复制：**按住左键 + 轻点右键** → 立即 `⌘C`（无计时）。
 - 粘贴：**按住右键 + 轻点左键** → `⌘V`，且必须在右键按下后没有产生平移位移。
-- 反馈：成功 = 一次触觉 tick + 菜单栏图标闪 ✓ 0.4 s；失败 = 图标闪红点 0.4 s。
+- 反馈：成功/失败都在**鼠标光标旁**弹一个极小徽标（≈22 pt 圆形，✓ 绿 / ✕ 红），0.4–0.6 s 淡出；另加一次触觉 tick。菜单栏图标不再用作反馈（不够显眼）。
 - 折叠选区：**永远不折叠**，复制后选区原样保留；不提供菜单开关，也不发 `←` 或合成单击。
 - 中键完全还给应用（原生自动滚动恢复）。
 
@@ -38,14 +38,14 @@
 - **复制判定**：`leftMouseDown` 处于按下状态时收到 `rightMouseDown` → 计时；`rightMouseUp` 距按下 <250 ms 且位移 <4 pt 即触发；期间吞掉右键事件的 up（避免右键菜单），右键 down 仍按现有规则处理。
 - **粘贴判定**：`rightMouseDown` 按下且**自按下以来累计位移 ≤3 pt** 时收到 `leftMouseDown` → 触发；吞掉这次左键的 down/up，不产生点击副作用。若已进入平移（>3 pt），左键一切行为保持原样。
 - **折叠**：不做。复制只发 `⌘C`，不碰选区、不发按键、不合成单击。
-- **反馈**：成功 → `NSHapticFeedbackManager.perform(.alignment)` + 菜单栏图标切到 ✓ 0.4 s；失败（`changeCount` 未变）→ 红点 0.4 s。
+- **反馈**：成功 → `NSHapticFeedbackManager.perform(.alignment)` + 光标旁徽标 ✓（绿）；失败（`changeCount` 未变）→ 光标旁徽标 ✕（红）。徽标规格：22 pt 圆角、`NSVisualEffectView(.hudWindow)` 底、SF Symbol 12 pt、`ignoresMouseEvents`、`nonactivatingPanel`、浮于所有窗口之上、只出现在光标所在屏、跟随屏幕 `visibleFrame` 夹紧、淡入 0.06 s / 停留 0.35 s / 淡出 0.2 s 后 `orderOut`。
 - **菜单**：只有 `复制粘贴 ▸ 开 / 关`，1 项；不留折叠开关。
 - **中键**：从 tap 拦截列表移除，行为完全交还系统。
 
 ## 留给实现者的决定
 
 - 触发用的「位移」取 `kCGMouseEventDeltaX/Y` 累计（与平移同一套 raw delta），阈值 3 pt。
-- 菜单栏图标闪动用现有 `StatusItem` 的临时图像切换 + 定时恢复；不新增窗口。
+- 光标徽标用独立轻量 `NSPanel`（不复用菜单栏图标）；同一时刻只允许一个，重复触发则重置计时与位置。
 - 复制/粘贴成功与否的日志走现有语义日志（`copy ok` / `copy empty` / `paste ok`），默认不写盘。
 
 ## 验收
