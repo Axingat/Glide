@@ -1,0 +1,35 @@
+name: 迭代任务
+description: 交给 Glide 的实现任务（打上 bot/implement 标签后自动开工）
+title: "[task] "
+labels: ["bot/implement"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: 目标
+      description: 这个任务要达成什么，用户看到的行为是什么
+      placeholder: 例如：按住右键 + 滚轮可以缩放画布
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: 范围与非目标
+      description: 改哪里、不改哪里
+      placeholder: 只改 Sources/Input；不动平移与复制粘贴
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收标准
+      description: 逐条可验证；bot 按这个自测
+      placeholder: |
+        1. 右键+滚轮向上放大、向下缩小
+        2. 不按右键时滚轮行为不变
+        3. 自测覆盖 X
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 目标版本
+      placeholder: 1.3
