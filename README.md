@@ -162,8 +162,8 @@ Sources/Tools/    CLI / PanHarness / SelfTest（不进入 .app）
   - 三个 delta 字段按 OpenLogi 写序写满：整数行 → fixed-point → point，point 最后写保证像素精度；投放用 `.cghidEventTap` + `CGEventSource(stateID: .hidSystemState)`。
   - 惯性阈值 5 pt/s；跨阈值前那帧即使 <1 点也发完再停，之后不再发；松手后每帧距离强制非递增。
   - 自由模式加次轴死区：`|minor| < 20% × |major|` 时次轴发 0；真 45° 斜拖两轴都发。
-  - 平移开始先用**同一 App（pid + bundle id）的缓存**立即定轴策略（TTL 45s）；没有缓存则先按自由两轴立即发，AX 探测在后台，结果只影响后续帧。
-  - App 激活后 200ms、鼠标进入新 App 窗口（同 App 1s 节流）、启动后当前前台 App 各做一次后台预热；同一 App 失败/超时最多 2 次/30s，pan active 时跳过。
+  - 平移开始先用**同一 App（pid + bundle id）的缓存**立即定轴策略（TTL 45s，最多 16 个 App，LRU 淘汰；只存三态/时间戳/appKey，不留元素链）；没有缓存则先按自由两轴立即发，AX 探测在后台，结果只影响后续帧。
+  - 预热只在两种时机发起：App 激活后 200ms、指针在某 App 内静止 ≥300ms；同 App 1s 节流、失败/超时 2 次/30s、pan active 时跳过；缓存命中或启动时不再额外探测。
 
 ## 诊断：侧键平移到底发没发、Finder 收没收到
 

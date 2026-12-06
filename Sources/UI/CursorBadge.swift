@@ -81,15 +81,15 @@ final class CursorBadgePanel: NSPanel, CursorBadgeSurface {
                                       .minYMargin, .maxYMargin]
         imageView.imageScaling = .scaleProportionallyDown
         imageView.contentTintColor = .systemGreen
-        imageView.image = NSImage(systemSymbolName: "checkmark",
-                                  accessibilityDescription: "复制成功")?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12,
-                                                                 weight: .bold))
-        effectView.addSubview(imageView)
+        prepareContent()
     }
 
     required init?(coder: NSCoder) {
         fatalError("CursorBadgePanel does not support NSCoder")
+    }
+
+    var hasContentForTesting: Bool {
+        imageView.superview != nil || imageView.image != nil
     }
 
     func setFrame(_ frame: NSRect) {
@@ -97,11 +97,24 @@ final class CursorBadgePanel: NSPanel, CursorBadgeSurface {
     }
 
     func orderFront() {
+        prepareContent()
         orderFront(nil)
     }
 
     func orderOut() {
         orderOut(nil)
+        imageView.image = nil
+        imageView.removeFromSuperview()
+    }
+
+    private func prepareContent() {
+        imageView.image = NSImage(systemSymbolName: "checkmark",
+                                  accessibilityDescription: "复制成功")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12,
+                                                                 weight: .bold))
+        if imageView.superview == nil {
+            effectView.addSubview(imageView)
+        }
     }
 
     func animateAlpha(to value: CGFloat,

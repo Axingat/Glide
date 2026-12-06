@@ -48,7 +48,7 @@ enum ProbeCLI {
             exit(2)
         }
 
-        let report = ScrollProbe.probeSync(point: point)
+        let report = ScrollProbe.probeSync(point: point, collectChain: true)
         emit(String(format: "result=%@ horizontal=%@ vertical=%@ duration=%.1fms cache=%@ error=%@",
                     report.result.title,
                     report.horizontal ? "yes" : "no",

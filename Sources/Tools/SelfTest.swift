@@ -625,7 +625,11 @@ enum SelfTest {
                       panel.isFloatingPanel &&
                       panel.becomesKeyOnlyIfNeeded,
                       "borderless + nonactivating + floating + becomesKeyOnlyIfNeeded")
+        harness.check(panel.hasContentForTesting,
+                      "徽标面板创建时含内容")
         panel.orderOut()
+        harness.check(!panel.hasContentForTesting,
+                      "隐藏后清空 image 与 contentView 子视图")
     }
 
     private static func testCopyPasteFeedback(_ harness: inout Harness) {
@@ -2240,6 +2244,37 @@ enum SelfTest {
                                     panActive: false, isHover: false),
                       "30s 窗口后恢复一次预算")
 
+        var debounce = PrewarmDebounce()
+        let first = debounce.noteActivity(at: 0)
+        harness.check(!debounce.fireIfDue(generation: first, now: 0.2),
+                      "静止不足 300ms 不触发")
+        harness.check(debounce.fireIfDue(generation: first, now: 0.3),
+                      "静止满 300ms 触发一次")
+        harness.check(!debounce.fireIfDue(generation: first, now: 0.4),
+                      "同一次静止只触发一次")
+        let second = debounce.noteActivity(at: 1.0)
+        let third = debounce.noteActivity(at: 1.2)
+        harness.check(!debounce.fireIfDue(generation: second, now: 1.5) &&
+                      debounce.fireIfDue(generation: third, now: 1.5),
+                      "连续移动使旧防抖失效，只在最后静止后触发")
+        let fourth = debounce.noteActivity(at: 2.0)
+        harness.check(!debounce.fireIfDue(generation: fourth, now: 2.1),
+                      "新的移动重新计时")
+
+        harness.check(!PrewarmPlanner.shouldProbe(cached: true,
+                                                  panActive: false,
+                                                  policyAllowed: true) &&
+                      !PrewarmPlanner.shouldProbe(cached: false,
+                                                  panActive: true,
+                                                  policyAllowed: true) &&
+                      !PrewarmPlanner.shouldProbe(cached: false,
+                                                  panActive: false,
+                                                  policyAllowed: false) &&
+                      PrewarmPlanner.shouldProbe(cached: false,
+                                                 panActive: false,
+                                                 policyAllowed: true),
+                      "缓存命中 / pan 中 / 节流时不发起，条件满足才探测")
+
         // 预热写入后首次手势直接取缓存；不需要再次 probe。
         var cache = ProbeCache(ttl: 45)
         cache.put("app:demo", .rangeUnknown, now: 100)
@@ -2250,6 +2285,31 @@ enum SelfTest {
                       "预热缓存 → 首次手势 cache hit")
         harness.check(cache.get("app:demo", now: 150) == nil,
                       "预热缓存 45s 后失效")
+
+        var lru = ProbeCache(ttl: 45, capacity: 16)
+        for index in 0..<17 {
+            lru.put("app:\(index)", .both, now: 100)
+        }
+        harness.check(lru.count == 16 &&
+                      lru.get("app:0", now: 100) == nil &&
+                      lru.get("app:16", now: 100) == .both,
+                      "缓存超过 16 条淘汰最旧",
+                      "count=\(lru.count)")
+        _ = lru.get("app:1", now: 100)
+        lru.put("app:17", .none, now: 100)
+        harness.check(lru.get("app:1", now: 100) == .both &&
+                      lru.get("app:2", now: 100) == nil &&
+                      lru.count == 16,
+                      "LRU：访问过的 app:1 保留，淘汰最久未用的 app:2",
+                      "count=\(lru.count)")
+        if let record = lru.record(forAppKey: "app:16", now: 100) {
+            let labels = Mirror(reflecting: record).children.compactMap(\.label)
+            harness.check(labels == ["appKey", "result", "timestamp"],
+                          "探测记录只含 appKey / 三态 / 时间戳，不含元素链",
+                          labels.joined(separator: ","))
+        } else {
+            harness.check(false, "能读取探测记录")
+        }
     }
 
     private static func testGridPacer(_ harness: inout Harness) {
@@ -2672,14 +2732,48 @@ enum SelfTest {
                       "F1..F20 / Space / Return / Tab / Escape / Home / End / Page / 方向 / 字母数字",
                       names.map { "\($0.key):\(KeyNameCatalog.keyName(Int64($0.key)))" }.joined(separator: ","))
 
-        let mask = TapEvents.mask
-        harness.check((mask & (CGEventMask(1) << CGEventType.keyDown.rawValue)) != 0 &&
-                      (mask & (CGEventMask(1) << CGEventType.keyUp.rawValue)) != 0 &&
-                      (mask & (CGEventMask(1) << CGEventType.flagsChanged.rawValue)) != 0 &&
-                      (mask & (CGEventMask(1) << CGEventType.rightMouseDown.rawValue)) != 0 &&
-                      (mask & (CGEventMask(1) << CGEventType.rightMouseUp.rawValue)) != 0 &&
-                      (mask & (CGEventMask(1) << CGEventType.rightMouseDragged.rawValue)) != 0,
+        let mouseMask = TapEvents.mask(for: .mouse)
+        let keyMask = TapEvents.mask(for: .key)
+        let movedBit = CGEventMask(1) << CGEventType.mouseMoved.rawValue
+        harness.check((mouseMask & movedBit) == 0 &&
+                      (keyMask & movedBit) != 0,
+                      "鼠标 mask 不含 mouseMoved；键盘 mask 含 mouseMoved")
+        harness.check((keyMask & (CGEventMask(1) << CGEventType.keyDown.rawValue)) != 0 &&
+                      (keyMask & (CGEventMask(1) << CGEventType.keyUp.rawValue)) != 0 &&
+                      (keyMask & (CGEventMask(1) << CGEventType.flagsChanged.rawValue)) != 0 &&
+                      (keyMask & (CGEventMask(1) << CGEventType.rightMouseDown.rawValue)) != 0 &&
+                      (keyMask & (CGEventMask(1) << CGEventType.rightMouseUp.rawValue)) != 0 &&
+                      (keyMask & (CGEventMask(1) << CGEventType.rightMouseDragged.rawValue)) != 0,
                       "tap mask 含 key* 与 rightMouseDown/Up/Dragged")
+
+        let mouseDelegate = AppDelegate()
+        mouseDelegate.suppressOutputForTesting = true
+        mouseDelegate.suppressPersistenceForTesting = true
+        mouseDelegate.setTriggerBindingForTesting(.defaultBinding)
+        let moved = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                            mouseCursorPosition: .zero, mouseButton: .left)!
+        harness.check(mouseDelegate.handle(event: moved)?.toOpaque() ==
+                        Unmanaged.passUnretained(moved).toOpaque() &&
+                      mouseDelegate.syntheticPostCount == 0,
+                      "鼠标触发模式下 mouseMoved 即使到达也直接放行、零合成")
+
+        var rebuiltKinds: [TriggerKind] = []
+        mouseDelegate.triggerKindRebuildOverride = { rebuiltKinds.append($0) }
+        mouseDelegate.setTriggerBindingForTesting(
+            TriggerBinding(kind: .mouse, buttonNumber: 1, keyCode: 0, modifiers: 0))
+        harness.check(rebuiltKinds.isEmpty &&
+                      mouseDelegate.triggerKindTapRebuildCountForTesting == 0,
+                      "同类型触发键切换不重建 tap")
+        mouseDelegate.setTriggerBindingForTesting(
+            TriggerBinding(kind: .key, buttonNumber: 4, keyCode: 99, modifiers: 2))
+        harness.check(rebuiltKinds == [.key] &&
+                      mouseDelegate.triggerKindTapRebuildCountForTesting == 1,
+                      "mouse→key 切换重建 tap 一次",
+                      "rebuilt=\(rebuiltKinds) count=\(mouseDelegate.triggerKindTapRebuildCountForTesting)")
+        mouseDelegate.setTriggerBindingForTesting(
+            TriggerBinding(kind: .key, buttonNumber: 4, keyCode: 98, modifiers: 2))
+        harness.check(mouseDelegate.triggerKindTapRebuildCountForTesting == 1,
+                      "key→key 不重建 tap")
 
         let triggerDelegate = AppDelegate()
         triggerDelegate.suppressOutputForTesting = true

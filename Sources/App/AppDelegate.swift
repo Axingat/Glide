@@ -94,7 +94,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let prewarmQueue = DispatchQueue(label: "local.glide.prewarm",
                                              qos: .utility)
     private var prewarmPolicy = PrewarmPolicy()
-    private var lastHoverEnqueueTime: CFAbsoluteTime = 0
+    private var hoverDebounce = PrewarmDebounce()
+    private var hoverDebounceTimer: Timer?
+    private var lastPointerPoint: CGPoint = .zero
     private let appKeyCache = AppKeyCache()
     private let panActiveLock = NSLock()
     private var panActiveSnapshot = false
@@ -118,8 +120,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var trustProbeOverride: (() -> Bool)?
     var promptOverride: (() -> Void)?
     var tapRebuildOverride: (() -> Void)?
+    var triggerKindRebuildOverride: ((TriggerKind) -> Void)?
     private var didPromptThisLaunch = false
     private(set) var tapRebuildCountForTesting = 0
+    private(set) var triggerKindTapRebuildCountForTesting = 0
     private(set) var menuRefreshCountForTesting = 0
 
     var axisLockForTesting: AxisLockMode { panMachine.config.axisLock }
@@ -225,6 +229,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSWorkspace.shared.notificationCenter.removeObserver(trustActivationObserver)
         }
         trustActivationObserver = nil
+        hoverDebounceTimer?.invalidate()
+        hoverDebounceTimer = nil
         closeCaptureWindow()
         copyPaste.reset()
         cursorBadge.hide()
@@ -300,11 +306,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                   app.processIdentifier != getpid() else { return }
             self.schedulePrewarmForApp(app, delay: 0.2)
         }
-
-        if let front = NSWorkspace.shared.frontmostApplication,
-           front.processIdentifier != getpid() {
-            schedulePrewarmForApp(front, delay: 0.5)
-        }
     }
 
     private func schedulePrewarmForApp(_ app: NSRunningApplication, delay: TimeInterval) {
@@ -318,17 +319,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func scheduleHoverPrewarm(point: CGPoint) {
-        guard enabled, !panMachine.isActive else { return }
-        let now = CACurrentMediaTime()
-        guard now - lastHoverEnqueueTime >= 0.2 else { return }
-        lastHoverEnqueueTime = now
-        prewarmQueue.async { [weak self] in
-            self?.handleHoverPrewarm(point: point)
+    /// 指针每次移动/拖动都重置 300ms 静止计时；只有停稳后才发起一次预热。
+    private func notePointerActivity(at point: CGPoint) {
+        lastPointerPoint = point
+        let generation = hoverDebounce.noteActivity(at: CACurrentMediaTime())
+        hoverDebounceTimer?.invalidate()
+        hoverDebounceTimer = nil
+        guard enabled else { return }
+        let timer = Timer(timeInterval: PrewarmDebounce.interval, repeats: false) {
+            [weak self] _ in
+            guard let self else { return }
+            self.hoverDebounceTimer = nil
+            guard !self.panMachine.isActive, !self.isPanActiveForPrewarm else { return }
+            guard self.hoverDebounce.fireIfDue(generation: generation,
+                                               now: CACurrentMediaTime()) else { return }
+            let point = self.lastPointerPoint
+            self.prewarmQueue.async { [weak self] in
+                self?.handleStationaryPrewarm(point: point)
+            }
         }
+        timer.tolerance = 0.03
+        RunLoop.main.add(timer, forMode: .common)
+        hoverDebounceTimer = timer
     }
 
-    private func handleHoverPrewarm(point: CGPoint) {
+    private func handleStationaryPrewarm(point: CGPoint) {
         guard !isPanActiveForPrewarm else { return }
         let key = appKeyCache.appKey(at: point, now: CACurrentMediaTime())
         let pidString = key.split(separator: ":", maxSplits: 1).first.map(String.init) ?? "0"
@@ -344,17 +359,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DebugPan.log("probe prewarm skip pan app=\(appKey)")
             return
         }
-        if let cached = ScrollProbe.cachedResult(forAppKey: appKey) {
+        let cached = ScrollProbe.cachedResult(forAppKey: appKey)
+        if let cached {
             DebugPan.log("probe prewarm app=\(appKey) result=\(cached.title) cache=yes")
             return
         }
         let now = CACurrentMediaTime()
-        guard prewarmPolicy.allow(appKey: appKey, now: now,
-                                  panActive: false, isHover: isHover) else {
+        let allowed = prewarmPolicy.allow(appKey: appKey, now: now,
+                                          panActive: isPanActiveForPrewarm,
+                                          isHover: isHover)
+        guard PrewarmPlanner.shouldProbe(cached: cached != nil,
+                                         panActive: isPanActiveForPrewarm,
+                                         policyAllowed: allowed) else {
             DebugPan.log("probe prewarm throttled app=\(appKey)")
             return
         }
-        guard !isPanActiveForPrewarm else { return }
         guard let probePoint = point ?? ScrollProbe.windowCenter(pid: pid) else {
             DebugPan.log("probe prewarm no-window app=\(appKey)")
             return
@@ -628,6 +647,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func applyTriggerBinding(_ binding: TriggerBinding) {
+        let oldKind = triggerBinding.kind
         triggerBinding = binding
         copyPaste.reset()
         cancelPan()
@@ -635,6 +655,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         applyConfig()
         persistSettings()
         updateMenu()
+        if oldKind != binding.kind {
+            rebuildTapForTriggerKind(binding.kind)
+        }
     }
 
     // MARK: 自定义触发键窗口
@@ -689,6 +712,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         cancelPan()
         enabled = true
         panSensitivity = ScrollSpeed.defaultValue
+        let oldTriggerKind = triggerBinding.kind
         triggerBinding = .defaultBinding
         copyPasteEnabled = true
         settings.zoomMode = .pinch
@@ -698,6 +722,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         applyConfig()
         persistSettings()
         stopAllInertia()
+        if oldTriggerKind != triggerBinding.kind {
+            rebuildTapForTriggerKind(triggerBinding.kind)
+        }
         refreshEnvironment(force: true)
     }
 
@@ -805,10 +832,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func setTriggerBindingForTesting(_ binding: TriggerBinding) {
+        let oldKind = triggerBinding.kind
         triggerBinding = binding
         copyPaste.reset()
         applyConfig()
         updateMenu()
+        if oldKind != binding.kind {
+            rebuildTapForTriggerKind(binding.kind)
+        }
+    }
+
+    private func rebuildTapForTriggerKind(_ kind: TriggerKind) {
+        guard tap != nil || triggerKindRebuildOverride != nil else { return }
+        triggerKindTapRebuildCountForTesting += 1
+        DebugPan.log("tap rebuilt for triggerKind=\(kind.rawValue)")
+        if let triggerKindRebuildOverride {
+            triggerKindRebuildOverride(kind)
+            return
+        }
+        destroyTap()
+        createTap()
     }
 
     private func createTap() {
@@ -821,7 +864,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
             options: .defaultTap,
-            eventsOfInterest: TapEvents.mask,
+            eventsOfInterest: TapEvents.mask(for: triggerBinding.kind),
             callback: eventTapCallback,
             userInfo: Unmanaged.passUnretained(self).toOpaque()
         ) else {
@@ -949,7 +992,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 panMachine.applyProbe(.none)
                 DebugPan.log(String(format: "probe default=none/free (no cache) elapsed=%.1fms",
                                     (CACurrentMediaTime() - start) * 1000))
-                ScrollProbe.request(point: point) { [weak self] result, report in
+                ScrollProbe.request(point: point,
+                                    collectChain: DebugPan.enabled) { [weak self] result, report in
                     guard let self, self.gestureGeneration == generation,
                           self.panMachine.isActive else { return }
                     self.panMachine.applyProbe(result)
@@ -1365,6 +1409,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let isUp = isMouseUpType(event.type)
         let isDragged = isMouseDraggedType(event.type)
 
+        if event.type == .mouseMoved || isDragged {
+            notePointerActivity(at: point)
+        }
+
         if event.type == .leftMouseDown {
             if copyPasteEnabled {
                 switch copyPaste.handleLeftDown(at: timestamp) {
@@ -1489,7 +1537,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if copyPasteEnabled {
                 copyPaste.noteMovement(dx: Double(raw.width), dy: Double(raw.height))
             }
-            scheduleHoverPrewarm(point: point)
             guard panMachine.isActive else { return Unmanaged.passUnretained(event) }
             feedActivePan(point: point, raw: raw,
                           timestamp: timestamp, label: "move")

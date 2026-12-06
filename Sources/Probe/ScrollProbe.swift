@@ -2,21 +2,62 @@ import Foundation
 import CoreGraphics
 import AppKit
 import ApplicationServices
-struct ProbeCache {
-    var ttl: TimeInterval
-    private var entries: [String: (time: TimeInterval, result: ScrollProbeResult)] = [:]
+struct ProbeRecord: Equatable {
+    let appKey: String
+    let result: ScrollProbeResult
+    let timestamp: TimeInterval
+}
 
-    init(ttl: TimeInterval = 45) {
+/// 只保留判定需要的 appKey / 三态结果 / 时间戳；容量 16，超出按 LRU 淘汰。
+struct ProbeCache {
+    static let defaultCapacity = 16
+    var ttl: TimeInterval
+    var capacity: Int
+    private var entries: [String: ProbeRecord] = [:]
+    private var recency: [String] = []
+
+    init(ttl: TimeInterval = 45, capacity: Int = ProbeCache.defaultCapacity) {
         self.ttl = ttl
+        self.capacity = max(1, capacity)
     }
 
+    var count: Int { entries.count }
+
     mutating func put(_ key: String, _ result: ScrollProbeResult, now: TimeInterval) {
-        entries[key] = (now, result)
+        pruneExpired(now: now)
+        entries[key] = ProbeRecord(appKey: key, result: result, timestamp: now)
+        touch(key)
+        while entries.count > capacity, let oldest = recency.first {
+            recency.removeFirst()
+            entries.removeValue(forKey: oldest)
+        }
     }
 
     mutating func get(_ key: String, now: TimeInterval) -> ScrollProbeResult? {
-        guard let entry = entries[key], now - entry.time <= ttl else { return nil }
-        return entry.result
+        record(forAppKey: key, now: now)?.result
+    }
+
+    mutating func record(forAppKey key: String, now: TimeInterval) -> ProbeRecord? {
+        guard let entry = entries[key] else { return nil }
+        guard now - entry.timestamp <= ttl else {
+            entries.removeValue(forKey: key)
+            recency.removeAll { $0 == key }
+            return nil
+        }
+        touch(key)
+        return entry
+    }
+
+    private mutating func touch(_ key: String) {
+        recency.removeAll { $0 == key }
+        recency.append(key)
+    }
+
+    private mutating func pruneExpired(now: TimeInterval) {
+        for (key, entry) in entries where now - entry.timestamp > ttl {
+            entries.removeValue(forKey: key)
+            recency.removeAll { $0 == key }
+        }
     }
 }
 
@@ -137,6 +178,7 @@ enum ScrollProbe {
 
     /// 异步探测；60ms 后台预算 + 80ms 主线程兜底，绝不阻塞事件 tap。
     static func request(point: CGPoint,
+                        collectChain: Bool = false,
                         completion: @escaping (ScrollProbeResult, Report) -> Void) {
         let started = CACurrentMediaTime()
         let box = CompletionBox(completion: completion)
@@ -144,13 +186,15 @@ enum ScrollProbe {
             box.finish(.both, Report(result: .both,
                                      horizontal: false,
                                      vertical: false,
-                                     chain: ["timeout after \(timeout)s"],
+                                     chain: collectChain
+                                        ? ["timeout after \(timeout)s"]
+                                        : [],
                                      duration: CACurrentMediaTime() - started,
                                      cacheHit: false,
                                      error: "timeout"))
         }
         queue.async {
-            let report = probeSync(point: point)
+            let report = probeSync(point: point, collectChain: collectChain)
             box.finish(report.result, report)
         }
     }
@@ -175,11 +219,11 @@ enum ScrollProbe {
         }
     }
 
-    static func probeSync(point: CGPoint) -> Report {
+    static func probeSync(point: CGPoint, collectChain: Bool = false) -> Report {
         let started = CACurrentMediaTime()
         guard AXIsProcessTrusted() else {
             return Report(result: .both, horizontal: false, vertical: false,
-                          chain: ["AXIsProcessTrusted=false"],
+                          chain: collectChain ? ["AXIsProcessTrusted=false"] : [],
                           duration: CACurrentMediaTime() - started,
                           cacheHit: false, error: "AX permission denied")
         }
@@ -199,7 +243,7 @@ enum ScrollProbe {
         }
         guard let startElement = start else {
             return Report(result: .both, horizontal: false, vertical: false,
-                          chain: [fallback, "no AX element"],
+                          chain: collectChain ? [fallback, "no AX element"] : [],
                           duration: CACurrentMediaTime() - started,
                           cacheHit: false, error: "no AX element")
         }
@@ -211,7 +255,7 @@ enum ScrollProbe {
             return Report(result: cached,
                           horizontal: flags.horizontal,
                           vertical: flags.vertical,
-                          chain: ["cache hit app=\(key)"],
+                          chain: collectChain ? ["cache hit app=\(key)"] : [],
                           duration: CACurrentMediaTime() - started,
                           cacheHit: true, error: nil)
         }
@@ -229,7 +273,7 @@ enum ScrollProbe {
             inspect(el, depth: 0, maxDepth: 2,
                     horizontal: &horizontal, vertical: &vertical,
                     sawScrollArea: &sawScrollArea,
-                    chain: &chain, limit: &limit)
+                    chain: &chain, collectChain: collectChain, limit: &limit)
             current = axElement(copyAttribute(el, kAXParentAttribute as String))
             depth += 1
         }
@@ -240,7 +284,9 @@ enum ScrollProbe {
 
         let report = Report(result: result, horizontal: horizontal,
                             vertical: vertical,
-                            chain: (fallback.isEmpty ? [] : [fallback]) + chain,
+                            chain: collectChain
+                                ? (fallback.isEmpty ? [] : [fallback]) + chain
+                                : [],
                             duration: CACurrentMediaTime() - started,
                             cacheHit: false, error: nil)
         cacheLock.lock()
@@ -263,6 +309,7 @@ enum ScrollProbe {
                                 vertical: inout Bool,
                                 sawScrollArea: inout Bool,
                                 chain: inout [String],
+                                collectChain: Bool,
                                 limit: inout Int) {
         guard limit > 0 else { return }
         limit -= 1
@@ -279,7 +326,8 @@ enum ScrollProbe {
         if h || hBar { horizontal = true }
         if v || vBar { vertical = true }
         if isScrollArea { sawScrollArea = true }
-        if h || v || hBar || vBar || isScrollArea || depth == 0 {
+        if collectChain,
+           h || v || hBar || vBar || isScrollArea || depth == 0 {
             let rangeUnknown = isScrollArea && !h && !v
             let entry = chainEntry(role: role, horizontal: h || hBar,
                                    vertical: v || vBar,
@@ -292,7 +340,7 @@ enum ScrollProbe {
             inspect(child, depth: depth + 1, maxDepth: maxDepth,
                     horizontal: &horizontal, vertical: &vertical,
                     sawScrollArea: &sawScrollArea,
-                    chain: &chain, limit: &limit)
+                    chain: &chain, collectChain: collectChain, limit: &limit)
             if limit <= 0 { break }
         }
     }
