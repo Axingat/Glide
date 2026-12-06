@@ -1,9 +1,11 @@
 name: notify-orca
-# 开新 issue（或给它打上 bot/implement）时，通知 Orca 唤醒 bot 开工。
+# 通知 Orca：新 issue / 给 issue 打 bot/implement / issue 里出现 /run 指令。
 # 需要仓库 secret：ORCA_TASK_WEBHOOK = Orca 自动化卡片上的 webhook URL。
 on:
   issues:
     types: [opened, labeled]
+  issue_comment:
+    types: [created]
 
 permissions:
   issues: read
@@ -11,18 +13,21 @@ permissions:
 jobs:
   notify:
     if: >-
-      (github.event.action == 'opened' && contains(github.event.issue.labels.*.name, 'bot/implement')) ||
-      (github.event.action == 'labeled' && github.event.label.name == 'bot/implement')
+      (github.event_name == 'issues' && github.event.action == 'opened' && contains(github.event.issue.labels.*.name, 'bot/implement')) ||
+      (github.event_name == 'issues' && github.event.action == 'labeled' && github.event.label.name == 'bot/implement') ||
+      (github.event_name == 'issue_comment' && contains(github.event.comment.body, '/run'))
     runs-on: ubuntu-latest
     steps:
       - name: POST to Orca
         env:
           ORCA_URL: ${{ secrets.ORCA_TASK_WEBHOOK }}
+          KIND: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          REPO: ${{ github.repository }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
           ISSUE_TITLE: ${{ github.event.issue.title }}
           ISSUE_BODY: ${{ github.event.issue.body }}
-          REPO: ${{ github.repository }}
-          ACTION: ${{ github.event.action }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
         run: |
           if [ -z "$ORCA_URL" ]; then
             echo "ORCA_TASK_WEBHOOK 未设置，跳过"
@@ -30,9 +35,13 @@ jobs:
           fi
           payload=$(jq -n \
             --arg repo "$REPO" \
+            --arg kind "$KIND" \
             --arg action "$ACTION" \
             --argjson number "$ISSUE_NUMBER" \
             --arg title "$ISSUE_TITLE" \
             --arg body "$ISSUE_BODY" \
-            '{repo:$repo, action:$action, issue:{number:$number, title:$title, body:$body}}')
+            --arg comment "$COMMENT_BODY" \
+            '{repo:$repo, kind:$kind, action:$action,
+              issue:{number:$number, title:$title, body:$body},
+              comment:$comment}')
           curl -fsS -X POST -H 'Content-Type: application/json' --data "$payload" "$ORCA_URL"
