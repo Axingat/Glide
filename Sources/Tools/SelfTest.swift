@@ -80,7 +80,7 @@ enum SelfTest {
         testPanButtonMigration(&harness)
         testCustomTriggerCapture(&harness)
         testCustomTriggerWindow(&harness)
-        testCopyPaste(&harness)
+        testCopyPasteChords(&harness)
         testGestureZoomEventShape(&harness)
         testZoomAccumulation(&harness)
         testZoomFrameCap(&harness)
@@ -256,170 +256,105 @@ enum SelfTest {
                       "Esc 取消：丢弃捕获，不产生配置")
     }
 
-    private static func testCopyPaste(_ harness: inout Harness) {
-        print("\n[复制粘贴] 长按左键 / 中键 / 冲突 / 后退回归")
-        harness.check(CopyPasteConfig.longPressMs == 450 &&
-                      CopyPasteConfig.moveTolerance == 4,
-                      "长按阈值 450ms、位移阈值 4pt")
+    private static func testCopyPasteChords(_ harness: inout Harness) {
+        print("\n[复制粘贴] 左键+右键轻点复制")
 
-        var shortPress = LeftLongPressState()
-        shortPress.begin(point: .zero, timestamp: 0)
-        harness.check(!shortPress.tick(now: 0.300) &&
-                      !shortPress.release(),
-                      "按住 300ms 松开 → 不复制")
-        var movedPress = LeftLongPressState()
-        movedPress.begin(point: .zero, timestamp: 0)
-        harness.check(!movedPress.moved(to: CGPoint(x: 5, y: 0),
-                                        rawDelta: CGSize(width: 5, height: 0)) &&
-                      !movedPress.tick(now: 0.500),
-                      "位移 5pt 取消判定")
-        var thresholdPress = LeftLongPressState()
-        thresholdPress.begin(point: .zero, timestamp: 0)
-        harness.check(thresholdPress.tick(now: 0.450) &&
-                      thresholdPress.release(),
-                      "450ms 静止触发复制")
+        harness.check(CopyPasteConfig.copyMaxDuration == 0.25 &&
+                      CopyPasteConfig.copyMoveTolerance == 4,
+                      "复制阈值 250ms / 4pt")
 
-        let point = CGEvent(source: nil)?.location ?? .zero
-
-        func passed(_ result: Unmanaged<CGEvent>?, _ event: CGEvent) -> Bool {
-            result?.toOpaque() == Unmanaged.passUnretained(event).toOpaque()
-        }
         func mouse(_ type: CGEventType, at p: CGPoint, button: CGMouseButton) -> CGEvent {
             CGEvent(mouseEventSource: nil, mouseType: type,
                     mouseCursorPosition: p, mouseButton: button)!
         }
+        func passed(_ result: Unmanaged<CGEvent>?, _ event: CGEvent) -> Bool {
+            result?.toOpaque() == Unmanaged.passUnretained(event).toOpaque()
+        }
+        func controller(changeCount: @escaping () -> Int,
+                        emit: @escaping (CGKeyCode) -> Void) -> CopyPaste {
+            let chord = CopyPaste()
+            chord.isEnabled = { true }
+            chord.changeCount = changeCount
+            chord.emitKey = emit
+            chord.schedule = { _, work in work() }
+            return chord
+        }
 
-        // 450ms 静止 → Cmd+C；up 被吞；补一次单击。
-        let copyDelegate = AppDelegate()
-        copyDelegate.suppressOutputForTesting = true
-        copyDelegate.suppressPersistenceForTesting = true
-        copyDelegate.setTriggerBindingForTesting(.defaultBinding)
-        harness.check(copyDelegate.copyPasteEnabledForTesting,
-                      "默认开启")
-        let copyDown = mouse(.leftMouseDown, at: point, button: .left)
-        copyDown.setIntegerValueField(.mouseEventButtonNumber, value: 0)
-        harness.check(passed(copyDelegate.handle(event: copyDown), copyDown),
-                      "左键 down 照常放行")
-        copyDelegate.fireLeftLongPressForTesting()
-        let copy = copyDelegate.postedKeyForTesting
-        harness.check(copyDelegate.postedKeyCountForTesting == 1 &&
-                      copy?.keyCode == 8 &&
-                      copy?.flags.contains(.maskCommand) == true &&
-                      copy?.tap == .cghidEventTap &&
-                      copy?.marked == true,
-                      "长按 450ms 发 ⌘C：keyCode 8 + Command + HID + 自识别",
-                      "count=\(copyDelegate.postedKeyCountForTesting) key=\(copy?.keyCode ?? -1)")
-        let copyUp = mouse(.leftMouseUp, at: point, button: .left)
-        copyUp.setIntegerValueField(.mouseEventButtonNumber, value: 0)
-        harness.check(copyDelegate.handle(event: copyUp) == nil &&
-                      copyDelegate.syntheticLeftClickCountForTesting == 1,
-                      "复制后的 up 被吞，并合成一次左键单击取消选区")
+        var emitted: [CGKeyCode] = []
+        var pasteboard = 0
+        let copy = controller(changeCount: { pasteboard },
+                              emit: { key in
+                                  emitted.append(key)
+                                  pasteboard += 1
+                              })
+        harness.check(copy.handleLeftDown(at: 1.0) == .pass,
+                      "左键 down 放行并进入复制候选")
+        copy.handleRightDown(at: 1.1, swallowedByPan: true)
+        let copyDecision = copy.handleRightUp(at: 1.3)
+        harness.check(copyDecision == .copy(.copied, swallow: true) &&
+                      emitted == [CopyPasteConfig.copyKey],
+                      "左键按住 + 右键 200ms 轻点 → ⌘C 一次、吞右键 up",
+                      "decision=\(copyDecision) keys=\(emitted)")
 
-        // 中途移动 5pt → 不复制，左键事件全放行。
-        let moveDelegate = AppDelegate()
-        moveDelegate.suppressOutputForTesting = true
-        moveDelegate.suppressPersistenceForTesting = true
-        moveDelegate.setTriggerBindingForTesting(.defaultBinding)
-        let moveDown = mouse(.leftMouseDown, at: point, button: .left)
-        moveDown.setIntegerValueField(.mouseEventButtonNumber, value: 0)
-        _ = moveDelegate.handle(event: moveDown)
-        let moveDrag = mouse(.leftMouseDragged,
-                             at: CGPoint(x: point.x + 5, y: point.y),
-                             button: .left)
-        moveDrag.setIntegerValueField(.mouseEventButtonNumber, value: 0)
-        moveDrag.setIntegerValueField(.mouseEventDeltaX, value: 5)
-        let moveDragPassed = passed(moveDelegate.handle(event: moveDrag), moveDrag)
-        moveDelegate.fireLeftLongPressForTesting()
-        let moveUp = mouse(.leftMouseUp,
-                           at: CGPoint(x: point.x + 5, y: point.y),
-                           button: .left)
-        moveUp.setIntegerValueField(.mouseEventButtonNumber, value: 0)
-        let moveUpPassed = passed(moveDelegate.handle(event: moveUp), moveUp)
-        harness.check(moveDragPassed &&
-                      moveUpPassed &&
-                      moveDelegate.postedKeyCountForTesting == 0 &&
-                      moveDelegate.syntheticLeftClickCountForTesting == 0,
-                      "移动≥4pt → 不复制、左键 drag/up 零拦截",
-                      "drag=\(moveDragPassed) up=\(moveUpPassed) keys=\(moveDelegate.postedKeyCountForTesting) clicks=\(moveDelegate.syntheticLeftClickCountForTesting)")
+        var slowEmitted: [CGKeyCode] = []
+        let slow = controller(changeCount: { 0 }, emit: { slowEmitted.append($0) })
+        _ = slow.handleLeftDown(at: 0)
+        slow.handleRightDown(at: 0.1, swallowedByPan: true)
+        harness.check(slow.handleRightUp(at: 0.4) == .pass && slowEmitted.isEmpty,
+                      "右键按住 300ms 松开 → 不复制",
+                      "keys=\(slowEmitted)")
 
-        // 提前 0ms 松开 → 不复制。
-        let shortDelegate = AppDelegate()
-        shortDelegate.suppressOutputForTesting = true
-        shortDelegate.suppressPersistenceForTesting = true
-        shortDelegate.setTriggerBindingForTesting(.defaultBinding)
-        let shortDown = mouse(.leftMouseDown, at: point, button: .left)
-        shortDown.setIntegerValueField(.mouseEventButtonNumber, value: 0)
-        let shortUp = mouse(.leftMouseUp, at: point, button: .left)
-        shortUp.setIntegerValueField(.mouseEventButtonNumber, value: 0)
-        harness.check(passed(shortDelegate.handle(event: shortDown), shortDown) &&
-                      passed(shortDelegate.handle(event: shortUp), shortUp) &&
-                      shortDelegate.postedKeyCountForTesting == 0,
-                      "按住不足 450ms 松开 → 不复制")
+        var movedEmitted: [CGKeyCode] = []
+        let moved = controller(changeCount: { 0 }, emit: { movedEmitted.append($0) })
+        _ = moved.handleLeftDown(at: 0)
+        moved.handleRightDown(at: 0.1, swallowedByPan: true)
+        moved.noteMovement(dx: 5, dy: 0)
+        harness.check(moved.handleRightUp(at: 0.2) == .pass && movedEmitted.isEmpty,
+                      "右键轻点期间位移 5pt → 不复制",
+                      "keys=\(movedEmitted)")
 
-        // 中键单击 → Cmd+V，down/up 都吞。
-        let pasteDelegate = AppDelegate()
-        pasteDelegate.suppressOutputForTesting = true
-        pasteDelegate.suppressPersistenceForTesting = true
-        pasteDelegate.setTriggerBindingForTesting(.defaultBinding)
-        let middleDown = mouse(.otherMouseDown, at: point, button: .center)
-        middleDown.setIntegerValueField(.mouseEventButtonNumber, value: 2)
-        let middleUp = mouse(.otherMouseUp, at: point, button: .center)
-        middleUp.setIntegerValueField(.mouseEventButtonNumber, value: 2)
-        let middleDownResult = pasteDelegate.handle(event: middleDown)
-        let paste = pasteDelegate.postedKeyForTesting
-        let middleUpResult = pasteDelegate.handle(event: middleUp)
-        harness.check(middleDownResult == nil &&
-                      middleUpResult == nil &&
-                      paste?.keyCode == 9 &&
-                      paste?.flags.contains(.maskCommand) == true &&
-                      paste?.tap == .cghidEventTap &&
-                      paste?.marked == true,
-                      "中键单击 → ⌘V（keyCode 9 + Command + HID），down/up 都吞")
+        let empty = controller(changeCount: { 0 }, emit: { _ in })
+        _ = empty.handleLeftDown(at: 0)
+        empty.handleRightDown(at: 0.1, swallowedByPan: true)
+        harness.check(empty.handleRightUp(at: 0.2) == .copy(.emptySelection, swallow: true),
+                      "changeCount 未变 → 空选区")
 
-        // 触发键=中键 → 中键粘贴禁用，走平移且无 Cmd+V。
-        pasteDelegate.resetForTesting()
-        pasteDelegate.setTriggerBindingForTesting(
-            TriggerBinding(kind: .mouse, buttonNumber: 2, keyCode: 0, modifiers: 0))
-        let conflictDown = mouse(.otherMouseDown, at: point, button: .center)
-        conflictDown.setIntegerValueField(.mouseEventButtonNumber, value: 2)
-        harness.check(pasteDelegate.handle(event: conflictDown) == nil &&
-                      pasteDelegate.isPanActiveForTesting &&
-                      pasteDelegate.postedKeyCountForTesting == 1,
-                      "触发键=中键：粘贴禁用、无 ⌘V、中键仍平移")
-        let conflictUp = mouse(.otherMouseUp, at: point, button: .center)
-        conflictUp.setIntegerValueField(.mouseEventButtonNumber, value: 2)
-        _ = pasteDelegate.handle(event: conflictUp)
-
-        // 触发键=后退3：复制/粘贴后后退键仍能平移。
-        let backDelegate = AppDelegate()
-        backDelegate.suppressOutputForTesting = true
-        backDelegate.suppressPersistenceForTesting = true
-        backDelegate.setTriggerBindingForTesting(
-            TriggerBinding(kind: .mouse, buttonNumber: 3, keyCode: 0, modifiers: 0))
-        let backCopyDown = mouse(.leftMouseDown, at: point, button: .left)
-        backCopyDown.setIntegerValueField(.mouseEventButtonNumber, value: 0)
-        _ = backDelegate.handle(event: backCopyDown)
-        backDelegate.fireLeftLongPressForTesting()
-        let backCopyUp = mouse(.leftMouseUp, at: point, button: .left)
-        backCopyUp.setIntegerValueField(.mouseEventButtonNumber, value: 0)
-        _ = backDelegate.handle(event: backCopyUp)
-        let backMiddleDown = mouse(.otherMouseDown, at: point, button: .center)
-        backMiddleDown.setIntegerValueField(.mouseEventButtonNumber, value: 2)
-        let backMiddleUp = mouse(.otherMouseUp, at: point, button: .center)
-        backMiddleUp.setIntegerValueField(.mouseEventButtonNumber, value: 2)
-        _ = backDelegate.handle(event: backMiddleDown)
-        _ = backDelegate.handle(event: backMiddleUp)
-        let backStart = mouse(.otherMouseDown, at: point, button: .center)
-        backStart.setIntegerValueField(.mouseEventButtonNumber, value: 3)
-        harness.check(backDelegate.handle(event: backStart) == nil &&
-                      backDelegate.isPanActiveForTesting,
-                      "复制/粘贴后，后退键3仍进入平移")
-        let backEnd = mouse(.otherMouseUp, at: point, button: .center)
-        backEnd.setIntegerValueField(.mouseEventButtonNumber, value: 3)
-        _ = backDelegate.handle(event: backEnd)
-        harness.check(!backDelegate.isPanActiveForTesting,
-                      "后退键松开结束平移")
-        backDelegate.resetForTesting()
+        let delegate = AppDelegate()
+        delegate.suppressOutputForTesting = true
+        delegate.suppressPersistenceForTesting = true
+        delegate.setTriggerBindingForTesting(.defaultBinding)
+        delegate.configureCopyPasteForTesting(
+            changeCount: { delegate.postedKeyCountForTesting },
+            schedule: { _, work in work() })
+        let point = CGEvent(source: nil)?.location ?? .zero
+        let leftDown = mouse(.leftMouseDown, at: point, button: .left)
+        leftDown.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        harness.check(passed(delegate.handle(event: leftDown), leftDown),
+                      "左键 down 原样放行")
+        let rightDown = mouse(.rightMouseDown, at: point, button: .right)
+        rightDown.setIntegerValueField(.mouseEventButtonNumber, value: 1)
+        harness.check(delegate.handle(event: rightDown) == nil,
+                      "右键 down 进平移并吞")
+        let replayBefore = delegate.replayCountForTesting
+        let rightUp = mouse(.rightMouseUp, at: point, button: .right)
+        rightUp.setIntegerValueField(.mouseEventButtonNumber, value: 1)
+        harness.check(delegate.handle(event: rightUp) == nil,
+                      "复制后右键 up 被吞")
+        let posted = delegate.postedKeyForTesting
+        harness.check(delegate.postedKeyCountForTesting == 1 &&
+                      posted?.keyCode == Int64(CopyPasteConfig.copyKey) &&
+                      posted?.flags.contains(.maskCommand) == true &&
+                      posted?.marked == true &&
+                      delegate.replayCountForTesting == replayBefore,
+                      "只发一次 ⌘C，右键不重放",
+                      "keys=\(delegate.postedKeyCountForTesting) replay=\(delegate.replayCountForTesting - replayBefore)")
+        let leftUp = mouse(.leftMouseUp, at: point, button: .left)
+        leftUp.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+        harness.check(passed(delegate.handle(event: leftUp), leftUp) &&
+                      delegate.postedKeyCountForTesting == 1,
+                      "复制后左键 up 放行，零额外按键/合成点击",
+                      "keys=\(delegate.postedKeyCountForTesting)")
+        delegate.resetForTesting()
     }
 
     private static func testGestureZoomEventShape(_ harness: inout Harness) {

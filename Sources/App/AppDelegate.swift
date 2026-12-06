@@ -54,8 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         get { settings.copyPasteEnabled }
         set { settings.copyPasteEnabled = newValue }
     }
-    private var leftLongPress = LeftLongPressState()
-    private var longPressTimer: Timer?
+    private var copyPaste = CopyPaste()
     private var middlePasteSwallowUp = false
     private var zoomEngine = ZoomEngine()
     private var zoomTimer: Timer?
@@ -132,7 +131,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var copyPasteEnabledForTesting: Bool { copyPasteEnabled }
     var postedKeyCountForTesting = 0
     private(set) var postedKeyForTesting: PostedKeyForTesting?
-    private(set) var syntheticLeftClickCountForTesting = 0
     private(set) var zoomFrameCountForTesting = 0
     private(set) var lastZoomFrameForTesting: ZoomFrame?
     private(set) var lastCommandScrollForTesting: CGEvent?
@@ -148,6 +146,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.settingsStore = settingsStore
         self.settings = Settings()
         super.init()
+        copyPaste.isEnabled = { [weak self] in self?.copyPasteEnabled ?? false }
+        copyPaste.emitKey = { [weak self] key in self?.postCommandKey(key) }
+        copyPaste.onOutcome = { outcome in
+            DebugPan.log(outcome == .copied ? "copy ok" : "copy empty")
+        }
     }
 
     func setClickThresholdsForTesting(distance: Double, duration: TimeInterval) {
@@ -161,7 +164,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func resetForTesting() {
         closeCaptureWindow()
-        cancelLongPress()
+        copyPaste.reset()
         middlePasteSwallowUp = false
         cancelPan()
         stopAllInertia()
@@ -178,9 +181,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setZoomMode(mode)
     }
 
-    func fireLeftLongPressForTesting() {
-        guard let start = leftLongPress.startedAt else { return }
-        fireLeftLongPressIfDue(now: start + CopyPasteConfig.longPressDuration + 0.001)
+    func configureCopyPasteForTesting(
+        changeCount: @escaping () -> Int,
+        schedule: @escaping (TimeInterval, @escaping () -> Void) -> Void
+    ) {
+        copyPaste.changeCount = changeCount
+        copyPaste.schedule = schedule
     }
 
     // MARK: 生命周期
@@ -212,7 +218,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         trustActivationObserver = nil
         closeCaptureWindow()
-        cancelLongPress()
+        copyPaste.reset()
         stopZoom()
         cancelPan()
         stopAllInertia()
@@ -579,7 +585,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             refreshEnvironment(force: true)
         } else {
             closeCaptureWindow()
-            cancelLongPress()
+            copyPaste.reset()
             middlePasteSwallowUp = false
             cancelPan()
             stopAllInertia()
@@ -607,7 +613,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func setCopyPasteEnabled(_ value: Bool) {
         copyPasteEnabled = value
         if !value {
-            cancelLongPress()
+            copyPaste.reset()
             middlePasteSwallowUp = false
         }
         persistSettings()
@@ -625,7 +631,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func applyTriggerBinding(_ binding: TriggerBinding) {
         triggerBinding = binding
         middlePasteSwallowUp = false
-        cancelLongPress()
+        copyPaste.reset()
         cancelPan()
         stopAllInertia()
         applyConfig()
@@ -690,7 +696,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings.zoomMode = .pinch
         settings.zoomStep = ZoomStepConfig.defaultValue
         zoomEngine.stepPerGrid = settings.zoomStep
-        cancelLongPress()
+        copyPaste.reset()
         middlePasteSwallowUp = false
         applyConfig()
         persistSettings()
@@ -766,7 +772,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if !trusted {
             closeCaptureWindow()
-            cancelLongPress()
+            copyPaste.reset()
             middlePasteSwallowUp = false
             stopZoom()
             cancelPan()
@@ -783,7 +789,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         } else {
             closeCaptureWindow()
-            cancelLongPress()
+            copyPaste.reset()
             middlePasteSwallowUp = false
             cancelPan()
             stopAllInertia()
@@ -860,7 +866,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
               type.map { String($0.rawValue) } ?? "-")
         // 禁用期间可能漏掉 up 事件，重启用后立即收尾，避免状态卡住。
         closeCaptureWindow()
-        cancelLongPress()
+        copyPaste.reset()
         middlePasteSwallowUp = false
         stopZoom()
         cancelPan()
@@ -1233,33 +1239,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         addGridPending(input.0, input.1)
     }
 
-    private func beginLeftLongPress(at point: CGPoint, timestamp: TimeInterval) {
-        cancelLongPress()
-        leftLongPress.begin(point: point, timestamp: timestamp)
-        let timer = Timer(timeInterval: CopyPasteConfig.longPressDuration,
-                          repeats: false) { [weak self] _ in
-            guard let self else { return }
-            self.longPressTimer = nil
-            self.fireLeftLongPressIfDue(now: CACurrentMediaTime())
-        }
-        timer.tolerance = 0.01
-        RunLoop.main.add(timer, forMode: .common)
-        longPressTimer = timer
-    }
-
-    private func cancelLongPress() {
-        longPressTimer?.invalidate()
-        longPressTimer = nil
-        leftLongPress.reset()
-    }
-
-    private func fireLeftLongPressIfDue(now: TimeInterval) {
-        guard copyPasteEnabled else { return }
-        guard leftLongPress.tick(now: now) else { return }
-        DebugPan.log("long press copy: post Cmd+C")
-        postCommandKey(CopyPasteConfig.copyKey)
-    }
-
     private func postCommandKey(_ keyCode: CGKeyCode) {
         guard let source = CGEventSource(stateID: .hidSystemState),
               let down = CGEvent(keyboardEventSource: source,
@@ -1279,28 +1258,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                                     marked: SyntheticScroll.isMine(down) &&
                                                             SyntheticScroll.isMine(up))
         guard !suppressOutputForTesting else { return }
-        down.post(tap: .cghidEventTap)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) {
-            up.post(tap: .cghidEventTap)
-        }
-    }
-
-    /// 已复制后的 up 被吞，用同一位置的完整左键单击折叠选区。
-    private func synthesizeLeftClick(at point: CGPoint) {
-        syntheticLeftClickCountForTesting += 1
-        DebugPan.log("long press copy: synthesize left click to collapse selection")
-        guard !suppressOutputForTesting,
-              let source = CGEventSource(stateID: .hidSystemState),
-              let down = CGEvent(mouseEventSource: source,
-                                 mouseType: .leftMouseDown,
-                                 mouseCursorPosition: point,
-                                 mouseButton: .left),
-              let up = CGEvent(mouseEventSource: source,
-                               mouseType: .leftMouseUp,
-                               mouseCursorPosition: point,
-                               mouseButton: .left) else { return }
-        SyntheticScroll.markForSynthetic(down)
-        SyntheticScroll.markForSynthetic(up)
         down.post(tap: .cghidEventTap)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) {
             up.post(tap: .cghidEventTap)
@@ -1414,19 +1371,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let isUp = isMouseUpType(event.type)
         let isDragged = isMouseDraggedType(event.type)
 
-        // 左键永不拦截；仅记录长按复制候选，事件照常放行。
         if event.type == .leftMouseDown {
             if copyPasteEnabled {
-                beginLeftLongPress(at: point, timestamp: timestamp)
+                switch copyPaste.handleLeftDown(at: timestamp) {
+                case .pass:
+                    break
+                case .swallowedForPaste:
+                    cancelPan()
+                    stopAllInertia()
+                    return nil
+                }
             }
             return Unmanaged.passUnretained(event)
         }
         if event.type == .leftMouseUp {
-            longPressTimer?.invalidate()
-            longPressTimer = nil
-            let copied = leftLongPress.release()
-            if copied && copyPasteEnabled {
-                synthesizeLeftClick(at: point)
+            if copyPasteEnabled, copyPaste.handleLeftUp() {
                 return nil
             }
             return Unmanaged.passUnretained(event)
@@ -1451,30 +1410,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 postCommandKey(CopyPasteConfig.pasteKey)
                 return nil
             }
-            guard triggerBinding.kind == .mouse,
-                  button == triggerBinding.buttonNumber else {
-                return Unmanaged.passUnretained(event)
+            var panStarted = false
+            if triggerBinding.kind == .mouse,
+               button == triggerBinding.buttonNumber {
+                // 异常情况下（丢过 up、重复 down）先把旧平移收尾。
+                cancelPan()
+                stopAllInertia()
+                debugLastPoint = point
+                panMachine.config.naturalScrolling = SystemSettings.isNaturalScrolling()
+                if case .engaged = panMachine.mouseDown(button: button,
+                                                        at: point,
+                                                        timestamp: timestamp) {
+                    beginPanSession(at: point,
+                                    timestamp: timestamp,
+                                    downEvent: event.copy(),
+                                    keyDownEvent: nil)
+                    panStarted = true
+                }
             }
-            // 异常情况下（丢过 up、重复 down）先把旧平移收尾。
-            cancelPan()
-            stopAllInertia()
-            debugLastPoint = point
-            panMachine.config.naturalScrolling = SystemSettings.isNaturalScrolling()
-            if case .engaged = panMachine.mouseDown(button: button,
-                                                    at: point,
-                                                    timestamp: timestamp) {
-                beginPanSession(at: point,
-                                timestamp: timestamp,
-                                downEvent: event.copy(),
-                                keyDownEvent: nil)
-                return nil
+            if event.type == .rightMouseDown, button == 1, copyPasteEnabled {
+                copyPaste.handleRightDown(at: timestamp, swallowedByPan: panStarted)
             }
-            return Unmanaged.passUnretained(event)
+            return panStarted ? nil : Unmanaged.passUnretained(event)
 
         case .rightMouseUp, .otherMouseUp:
             if event.type == .otherMouseUp, button == 2, middlePasteSwallowUp {
                 middlePasteSwallowUp = false
                 return nil
+            }
+            if event.type == .rightMouseUp, button == 1, copyPasteEnabled {
+                if case .copy(_, let swallow) = copyPaste.handleRightUp(at: timestamp) {
+                    cancelPan()
+                    stopAllInertia()
+                    return swallow ? nil : Unmanaged.passUnretained(event)
+                }
             }
             guard triggerBinding.kind == .mouse,
                   button == triggerBinding.buttonNumber,
@@ -1497,10 +1466,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return swallow ? nil : Unmanaged.passUnretained(event)
 
         case .leftMouseDragged:
-            // 左键拖拽可提供位移，但事件本身必须原样放行。
-            if !leftLongPress.moved(to: point, rawDelta: raw) {
-                longPressTimer?.invalidate()
-                longPressTimer = nil
+            // 左键拖拽可提供位移与组合键位移，但事件本身必须原样放行。
+            if copyPasteEnabled {
+                copyPaste.noteMovement(dx: Double(raw.width), dy: Double(raw.height))
             }
             if panMachine.isActive {
                 feedActivePan(point: point, raw: raw,
@@ -1509,6 +1477,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return Unmanaged.passUnretained(event)
 
         case .rightMouseDragged, .otherMouseDragged:
+            if copyPasteEnabled {
+                copyPaste.noteMovement(dx: Double(raw.width), dy: Double(raw.height))
+            }
             // pan 期间接受任何拖拽来源（Chorded/被页面占用的按钮也一样）。
             guard triggerBinding.kind == .mouse,
                   panMachine.isActive else {
@@ -1521,6 +1492,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 : Unmanaged.passUnretained(event)
 
         case .mouseMoved:
+            if copyPasteEnabled {
+                copyPaste.noteMovement(dx: Double(raw.width), dy: Double(raw.height))
+            }
             scheduleHoverPrewarm(point: point)
             guard panMachine.isActive else { return Unmanaged.passUnretained(event) }
             feedActivePan(point: point, raw: raw,
