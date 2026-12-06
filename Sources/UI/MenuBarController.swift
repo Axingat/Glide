@@ -14,4 +14,8 @@ final class MenuBarController {
         get { statusItem.toolTip }
         set { statusItem.toolTip = newValue }
     }
+
+    func flash(_ kind: FlashKind, for duration: TimeInterval) {
+        statusItem.flash(kind, for: duration)
+    }
 }

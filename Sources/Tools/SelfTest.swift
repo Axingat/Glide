@@ -83,6 +83,7 @@ enum SelfTest {
         testCopyPasteChords(&harness)
         testPasteChords(&harness)
         testMiddleClickPassesThrough(&harness)
+        testCopyPasteFeedback(&harness)
         testGestureZoomEventShape(&harness)
         testZoomAccumulation(&harness)
         testZoomFrameCap(&harness)
@@ -518,6 +519,46 @@ enum SelfTest {
                       "中键零合成事件、零粘贴",
                       "keys=\(delegate.postedKeyCountForTesting) pan=\(delegate.isPanActiveForTesting)")
         delegate.resetForTesting()
+    }
+
+    private static func testCopyPasteFeedback(_ harness: inout Harness) {
+        print("\n[复制粘贴] 成功触觉 + 图标 / 失败红点")
+
+        let previousPerformer = Haptic.performer
+        defer { Haptic.performer = previousPerformer }
+
+        var flashes: [FlashKind] = []
+        var ticks = 0
+        Haptic.performer = { ticks += 1 }
+        var pasteboard = 0
+        let success = CopyPaste()
+        success.isEnabled = { true }
+        success.changeCount = { pasteboard }
+        success.emitKey = { _ in pasteboard += 1 }
+        success.schedule = { _, work in work() }
+        success.feedback = { flashes.append($0) }
+        _ = success.handleLeftDown(at: 0)
+        success.handleRightDown(at: 0.1, swallowedByPan: true)
+        _ = success.handleRightUp(at: 0.2)
+        harness.check(flashes == [.success] && ticks == 1,
+                      "复制成功 → 图标闪 ✓ 一次 + 触觉一次",
+                      "flash=\(flashes) ticks=\(ticks)")
+
+        var failFlashes: [FlashKind] = []
+        var failTicks = 0
+        Haptic.performer = { failTicks += 1 }
+        let empty = CopyPaste()
+        empty.isEnabled = { true }
+        empty.changeCount = { 0 }
+        empty.emitKey = { _ in }
+        empty.schedule = { _, work in work() }
+        empty.feedback = { failFlashes.append($0) }
+        _ = empty.handleLeftDown(at: 0)
+        empty.handleRightDown(at: 0.1, swallowedByPan: true)
+        _ = empty.handleRightUp(at: 0.2)
+        harness.check(failFlashes == [.failure] && failTicks == 0,
+                      "空选区 → 图标闪失败一次、无触觉",
+                      "flash=\(failFlashes) ticks=\(failTicks)")
     }
 
     private static func testGestureZoomEventShape(_ harness: inout Harness) {

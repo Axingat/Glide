@@ -150,6 +150,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         copyPaste.onOutcome = { outcome in
             DebugPan.log(outcome == .copied ? "copy ok" : "copy empty")
         }
+        copyPaste.feedback = { [weak self] kind in
+            self?.menuBar?.flash(kind, for: 0.4)
+        }
     }
 
     func setClickThresholdsForTesting(distance: Double, duration: TimeInterval) {

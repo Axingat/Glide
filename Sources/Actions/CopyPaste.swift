@@ -34,6 +34,7 @@ final class CopyPaste {
     var changeCount: () -> Int = { NSPasteboard.general.changeCount }
     var emitKey: (CGKeyCode) -> Void = { _ in }
     var onOutcome: (CopyOutcome) -> Void = { _ in }
+    var feedback: (FlashKind) -> Void = { _ in }
     var schedule: (TimeInterval, @escaping () -> Void) -> Void = { delay, work in
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
@@ -153,6 +154,13 @@ final class CopyPaste {
     }
 
     private func finish(_ outcome: CopyOutcome) {
+        switch outcome {
+        case .copied:
+            feedback(.success)
+            Haptic.tick()
+        case .emptySelection:
+            feedback(.failure)
+        }
         onOutcome(outcome)
     }
 }
