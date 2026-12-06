@@ -1,0 +1,38 @@
+name: notify-orca
+# 开新 issue（或给它打上 bot/implement）时，通知 Orca 唤醒 bot 开工。
+# 需要仓库 secret：ORCA_TASK_WEBHOOK = Orca 自动化卡片上的 webhook URL。
+on:
+  issues:
+    types: [opened, labeled]
+
+permissions:
+  issues: read
+
+jobs:
+  notify:
+    if: >-
+      (github.event.action == 'opened' && contains(github.event.issue.labels.*.name, 'bot/implement')) ||
+      (github.event.action == 'labeled' && github.event.label.name == 'bot/implement')
+    runs-on: ubuntu-latest
+    steps:
+      - name: POST to Orca
+        env:
+          ORCA_URL: ${{ secrets.ORCA_TASK_WEBHOOK }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          REPO: ${{ github.repository }}
+          ACTION: ${{ github.event.action }}
+        run: |
+          if [ -z "$ORCA_URL" ]; then
+            echo "ORCA_TASK_WEBHOOK 未设置，跳过"
+            exit 0
+          fi
+          payload=$(jq -n \
+            --arg repo "$REPO" \
+            --arg action "$ACTION" \
+            --argjson number "$ISSUE_NUMBER" \
+            --arg title "$ISSUE_TITLE" \
+            --arg body "$ISSUE_BODY" \
+            '{repo:$repo, action:$action, issue:{number:$number, title:$title, body:$body}}')
+          curl -fsS -X POST -H 'Content-Type: application/json' --data "$payload" "$ORCA_URL"
