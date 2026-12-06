@@ -1379,6 +1379,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 case .swallowedForPaste:
                     cancelPan()
                     stopAllInertia()
+                    DebugPan.log("paste: post Cmd+V")
                     return nil
                 }
             }
@@ -1439,10 +1440,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return nil
             }
             if event.type == .rightMouseUp, button == 1, copyPasteEnabled {
-                if case .copy(_, let swallow) = copyPaste.handleRightUp(at: timestamp) {
+                switch copyPaste.handleRightUp(at: timestamp) {
+                case .copy(_, let swallow):
                     cancelPan()
                     stopAllInertia()
                     return swallow ? nil : Unmanaged.passUnretained(event)
+                case .swallow:
+                    cancelPan()
+                    stopAllInertia()
+                    return nil
+                case .pass:
+                    break
                 }
             }
             guard triggerBinding.kind == .mouse,
@@ -1468,6 +1476,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .leftMouseDragged:
             // 左键拖拽可提供位移与组合键位移，但事件本身必须原样放行。
             if copyPasteEnabled {
+                if copyPaste.swallowsLeftEventsUntilUp {
+                    return nil
+                }
                 copyPaste.noteMovement(dx: Double(raw.width), dy: Double(raw.height))
             }
             if panMachine.isActive {
@@ -1478,6 +1489,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         case .rightMouseDragged, .otherMouseDragged:
             if copyPasteEnabled {
+                if event.type == .rightMouseDragged, copyPaste.swallowsRightEventsUntilUp {
+                    return nil
+                }
                 copyPaste.noteMovement(dx: Double(raw.width), dy: Double(raw.height))
             }
             // pan 期间接受任何拖拽来源（Chorded/被页面占用的按钮也一样）。

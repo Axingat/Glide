@@ -10,6 +10,7 @@ enum CopyOutcome: Equatable {
 enum CopyPasteConfig {
     static let copyMaxDuration: TimeInterval = 0.25
     static let copyMoveTolerance: CGFloat = 4
+    static let pasteMoveTolerance: CGFloat = 3
     static let copyKey: CGKeyCode = 8
     static let pasteKey: CGKeyCode = 9
     /// ⌘C 由目标 App 异步处理；分几次探测 pasteboard，避免误报失败。
@@ -41,11 +42,29 @@ final class CopyPaste {
     private var rightDownAt: TimeInterval?
     private var rightDownSwallowed = false
     private var pathSinceRightDown: CGFloat = 0
+    private var swallowLeftUntilUp = false
+    private var rightPasted = false
     private var copyGeneration = 0
+
+    var swallowsLeftEventsUntilUp: Bool { swallowLeftUntilUp }
+    var swallowsRightEventsUntilUp: Bool {
+        rightDownAt != nil && rightPasted && rightDownSwallowed
+    }
 
     func handleLeftDown(at timestamp: TimeInterval) -> LeftDownDecision {
         guard isEnabled() else { return .pass }
-        if rightDownAt == nil {
+        if swallowLeftUntilUp { return .swallowedForPaste }
+        if rightDownAt != nil {
+            // 右键按下后没有产生平移位移才判粘贴；否则左键完全交还原应用。
+            guard pathSinceRightDown <= CopyPasteConfig.pasteMoveTolerance else {
+                return .pass
+            }
+            swallowLeftUntilUp = true
+            rightPasted = true
+            emitKey(CopyPasteConfig.pasteKey)
+            return .swallowedForPaste
+        }
+        if leftDownAt == nil {
             leftDownAt = timestamp
         }
         return .pass
@@ -53,6 +72,10 @@ final class CopyPaste {
 
     func handleLeftUp() -> Bool {
         leftDownAt = nil
+        if swallowLeftUntilUp {
+            swallowLeftUntilUp = false
+            return true
+        }
         return false
     }
 
@@ -62,21 +85,24 @@ final class CopyPaste {
         rightDownAt = timestamp
         rightDownSwallowed = swallowedByPan
         pathSinceRightDown = 0
+        rightPasted = false
     }
 
     func handleRightUp(at timestamp: TimeInterval) -> RightUpDecision {
         guard let start = rightDownAt else { return .pass }
         let swallowed = rightDownSwallowed
+        let pasted = rightPasted
         let isCopy = leftDownAt != nil &&
             timestamp - start < CopyPasteConfig.copyMaxDuration &&
             pathSinceRightDown < CopyPasteConfig.copyMoveTolerance
         rightDownAt = nil
         rightDownSwallowed = false
         pathSinceRightDown = 0
+        rightPasted = false
         if isCopy {
             return .copy(performCopy(), swallow: swallowed)
         }
-        return .pass
+        return pasted && swallowed ? .swallow : .pass
     }
 
     /// 右键按住期间累计原始位移；复制阈值 4pt、粘贴阈值 3pt 共用这一份。
@@ -90,6 +116,8 @@ final class CopyPaste {
         rightDownAt = nil
         rightDownSwallowed = false
         pathSinceRightDown = 0
+        swallowLeftUntilUp = false
+        rightPasted = false
         copyGeneration += 1
     }
 
