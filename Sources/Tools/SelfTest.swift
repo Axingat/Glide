@@ -103,6 +103,7 @@ enum SelfTest {
         testZoomModePersists(&harness)
         testZoomLoggingGated(&harness)
         testBundleMetadata(&harness)
+        testAppIcon(&harness)
         testAsyncLog(&harness)
         testSettingsDomainMigration(&harness)
         testAppKeyCache(&harness)
@@ -1154,6 +1155,34 @@ enum SelfTest {
         harness.check(lines == ["zoom begin", "zoom end"],
                       "开启时 begin/end 各一行",
                       lines.joined(separator: " | "))
+    }
+
+    private static func testAppIcon(_ harness: inout Harness) {
+        print("\n[图标] magicmouse / 回退链 / AppIcon.icns")
+
+        harness.check(StatusIcon.symbolNames == ["magicmouse", "computermouse", "computermouse.fill"],
+                      "菜单栏首选 magicmouse，回退 computermouse → computermouse.fill",
+                      StatusIcon.symbolNames.joined(separator: " → "))
+        if let image = StatusIcon.image() {
+            harness.check(image.isTemplate,
+                          "菜单栏符号按 template 渲染")
+        } else {
+            harness.check(false, "能加载 magicmouse 或回退符号")
+        }
+
+        let root = FileManager.default.currentDirectoryPath
+        let iconPath = root + "/Glide.app/Contents/Resources/AppIcon.icns"
+        let iconData = try? Data(contentsOf: URL(fileURLWithPath: iconPath))
+        let iconBytes = iconData?.count ?? 0
+        harness.check(iconBytes > 0 &&
+                      iconData?.prefix(4) == Data("icns".utf8),
+                      "AppIcon.icns 存在且为 icns 格式",
+                      "bytes=\(iconBytes)")
+
+        let infoPath = root + "/Glide.app/Contents/Info.plist"
+        let info = NSDictionary(contentsOfFile: infoPath)
+        harness.check(info?["CFBundleIconFile"] as? String == "AppIcon",
+                      "Info.plist CFBundleIconFile = AppIcon")
     }
 
     private static func testBundleMetadata(_ harness: inout Harness) {

@@ -18,6 +18,11 @@ mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources" .build
 echo "==> 校验 Info.plist"
 plutil -lint Info.plist
 
+echo "==> 准备 App 图标"
+if [ ! -s Resources/AppIcon.icns ]; then
+  ./scripts/make-icon.sh
+fi
+
 echo "==> 编译生产 App（Core/Input/Probe/Actions/UI/App，无 Tools）"
 PROD_SOURCES=$(find Sources/Core Sources/Input Sources/Probe Sources/Actions Sources/UI Sources/App -name '*.swift' | sort)
 xcrun swiftc \
@@ -58,9 +63,10 @@ xcrun swiftc \
   -o "${TEST_BIN}"
 chmod +x "${TEST_BIN}"
 
-echo "==> 拷贝 Info.plist"
+echo "==> 拷贝 Info.plist 与 App 图标"
 cp Info.plist "${APP}/Contents/Info.plist"
 plutil -lint "${APP}/Contents/Info.plist"
+cp Resources/AppIcon.icns "${APP}/Contents/Resources/AppIcon.icns"
 
 echo "==> 校验仅 arm64"
 ARCHS=$(lipo -archs "${BIN}")
