@@ -4,6 +4,7 @@ import CoreGraphics
 
 enum CopyOutcome: Equatable {
     case copied
+    case skippedEmpty
     case emptySelection
 }
 
@@ -34,7 +35,8 @@ final class CopyPaste {
     var changeCount: () -> Int = { NSPasteboard.general.changeCount }
     var emitKey: (CGKeyCode) -> Void = { _ in }
     var onOutcome: (CopyOutcome) -> Void = { _ in }
-    var feedback: (FlashKind) -> Void = { _ in }
+    var onSuccess: () -> Void = { }
+    var selectionProbe: () -> SelectionState = SelectionProbe.focusedSelection
     var schedule: (TimeInterval, @escaping () -> Void) -> Void = { delay, work in
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
@@ -123,6 +125,12 @@ final class CopyPaste {
     }
 
     func performCopy() -> CopyOutcome {
+        // 空/空白选区不进入复制流程：不发键、不触觉、不弹徽标。
+        // AX 不可用或报错按 unknown 处理，继续走 changeCount 判定。
+        if selectionProbe() == .empty {
+            finish(.skippedEmpty)
+            return .skippedEmpty
+        }
         let before = changeCount()
         emitKey(CopyPasteConfig.copyKey)
         if changeCount() != before {
@@ -154,12 +162,9 @@ final class CopyPaste {
     }
 
     private func finish(_ outcome: CopyOutcome) {
-        switch outcome {
-        case .copied:
-            feedback(.success)
+        if outcome == .copied {
+            onSuccess()
             Haptic.tick()
-        case .emptySelection:
-            feedback(.failure)
         }
         onOutcome(outcome)
     }

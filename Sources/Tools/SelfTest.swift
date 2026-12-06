@@ -84,6 +84,7 @@ enum SelfTest {
         testPasteChords(&harness)
         testMiddleClickPassesThrough(&harness)
         testCopyPasteFeedback(&harness)
+        testCursorBadge(&harness)
         testCopyPasteMenuAndSettings(&harness)
         testGestureZoomEventShape(&harness)
         testZoomAccumulation(&harness)
@@ -278,6 +279,7 @@ enum SelfTest {
                         emit: @escaping (CGKeyCode) -> Void) -> CopyPaste {
             let chord = CopyPaste()
             chord.isEnabled = { true }
+            chord.selectionProbe = { .hasSelection }
             chord.changeCount = changeCount
             chord.emitKey = emit
             chord.schedule = { _, work in work() }
@@ -329,7 +331,8 @@ enum SelfTest {
         delegate.setTriggerBindingForTesting(.defaultBinding)
         delegate.configureCopyPasteForTesting(
             changeCount: { delegate.postedKeyCountForTesting },
-            schedule: { _, work in work() })
+            schedule: { _, work in work() },
+            selectionProbe: { .hasSelection })
         let point = CGEvent(source: nil)?.location ?? .zero
         let leftDown = mouse(.leftMouseDown, at: point, button: .left)
         leftDown.setIntegerValueField(.mouseEventButtonNumber, value: 0)
@@ -522,44 +525,183 @@ enum SelfTest {
         delegate.resetForTesting()
     }
 
+    private final class BadgeSurfaceSpy: CursorBadgeSurface {
+        private(set) var frame: NSRect = .zero
+        var alphaValue: CGFloat = 0 { didSet { updateCount += 1 } }
+        private(set) var updateCount = 0
+        private(set) var orderFrontCount = 0
+        private(set) var orderOutCount = 0
+
+        func setFrame(_ frame: NSRect) {
+            self.frame = frame
+            updateCount += 1
+        }
+
+        func orderFront() {
+            orderFrontCount += 1
+        }
+
+        func orderOut() {
+            orderOutCount += 1
+        }
+
+        func animateAlpha(to value: CGFloat,
+                          duration: TimeInterval,
+                          completion: (() -> Void)?) {
+            alphaValue = value
+            completion?()
+        }
+    }
+
+    private static func testCursorBadge(_ harness: inout Harness) {
+        print("\n[反馈] 光标徽标位置 / 单实例 / 面板配置")
+
+        let visible = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let size = CursorBadgeLayout.size
+        let corners = [
+            CGPoint(x: 0, y: 0),
+            CGPoint(x: visible.maxX, y: 0),
+            CGPoint(x: 0, y: visible.maxY),
+            CGPoint(x: visible.maxX, y: visible.maxY),
+        ]
+        for cursor in corners {
+            let frame = CursorBadgeLayout.clampedFrame(cursor: cursor,
+                                                       visibleFrame: visible)
+            harness.check(frame.minX >= visible.minX &&
+                          frame.maxX <= visible.maxX &&
+                          frame.minY >= visible.minY &&
+                          frame.maxY <= visible.maxY &&
+                          frame.size == size,
+                          "光标 \(Int(cursor.x)),\(Int(cursor.y)) 徽标夹紧在 visibleFrame 内",
+                          "\(frame)")
+        }
+        harness.check(CursorBadgeLayout.clampedFrame(
+                          cursor: CGPoint(x: 100, y: 100),
+                          visibleFrame: visible).origin == CGPoint(x: 114, y: 114),
+                      "默认偏移 (14, 14)")
+
+        let spy = BadgeSurfaceSpy()
+        var factoryCount = 0
+        var pending: [() -> Void] = []
+        let badge = CursorBadge(
+            makeSurface: {
+                factoryCount += 1
+                return spy
+            },
+            visibleFrame: { _ in visible },
+            schedule: { _, work in pending.append(work) })
+        badge.show(at: CGPoint(x: 100, y: 100))
+        badge.show(at: CGPoint(x: 200, y: 200))
+        badge.show(at: CGPoint(x: 300, y: 300))
+        harness.check(factoryCount == 1 && spy.orderFrontCount == 3,
+                      "连续触发只有 1 个实例，复用同一个徽标",
+                      "instances=\(factoryCount) shows=\(spy.orderFrontCount)")
+        let expected = CursorBadgeLayout.clampedFrame(cursor: CGPoint(x: 300, y: 300),
+                                                      visibleFrame: visible)
+        harness.check(spy.frame == expected,
+                      "重复触发以最后位置为准")
+
+        badge.hide()
+        let updatesAfterHide = spy.updateCount
+        let frontsAfterHide = spy.orderFrontCount
+        for work in pending { work() }
+        harness.check(spy.updateCount == updatesAfterHide &&
+                      spy.orderFrontCount == frontsAfterHide &&
+                      spy.orderOutCount == 1,
+                      "hide 后旧计时不再更新位图",
+                      "updates=\(spy.updateCount - updatesAfterHide) outs=\(spy.orderOutCount)")
+
+        let panel = CursorBadgePanel()
+        harness.check(panel.ignoresMouseEvents,
+                      "ignoresMouseEvents = true")
+        harness.check(panel.level.rawValue == NSWindow.Level.statusBar.rawValue + 1,
+                      "level = .statusBar + 1")
+        harness.check(panel.collectionBehavior.contains(.canJoinAllSpaces) &&
+                      panel.collectionBehavior.contains(.stationary) &&
+                      panel.collectionBehavior.contains(.fullScreenAuxiliary),
+                      "collectionBehavior 含 canJoinAllSpaces / stationary / fullScreenAuxiliary")
+        harness.check(panel.styleMask.contains(.borderless) &&
+                      panel.styleMask.contains(.nonactivatingPanel) &&
+                      panel.isFloatingPanel &&
+                      panel.becomesKeyOnlyIfNeeded,
+                      "borderless + nonactivating + floating + becomesKeyOnlyIfNeeded")
+        panel.orderOut()
+    }
+
     private static func testCopyPasteFeedback(_ harness: inout Harness) {
-        print("\n[复制粘贴] 成功触觉 + 图标 / 失败红点")
+        print("\n[复制粘贴] 空选区预检 / 成功徽标 / 失败静默")
 
         let previousPerformer = Haptic.performer
         defer { Haptic.performer = previousPerformer }
 
-        var flashes: [FlashKind] = []
+        harness.check(SelectionProbe.classify(text: "") == .empty &&
+                      SelectionProbe.classify(text: " \n\t") == .empty &&
+                      SelectionProbe.classify(text: nil) == .empty &&
+                      SelectionProbe.classify(text: "a") == .hasSelection,
+                      "AXSelectedText：nil/空串/空白 → empty，有字 → hasSelection")
+        harness.check(SelectionProbe.classify(result: .attributeUnsupported,
+                                              value: "x" as CFString) == .unknown &&
+                      SelectionProbe.classify(result: .success,
+                                              value: "x" as CFString) == .hasSelection,
+                      "AX 错误 → unknown，成功值 → hasSelection")
+
         var ticks = 0
         Haptic.performer = { ticks += 1 }
+
+        // 空选区：零按键、零徽标、零触觉。
+        var skippedKeys = 0
+        var skippedSuccess = 0
+        let skipped = CopyPaste()
+        skipped.isEnabled = { true }
+        skipped.selectionProbe = { .empty }
+        skipped.changeCount = { 0 }
+        skipped.emitKey = { _ in skippedKeys += 1 }
+        skipped.schedule = { _, work in work() }
+        skipped.onSuccess = { skippedSuccess += 1 }
+        _ = skipped.handleLeftDown(at: 0)
+        skipped.handleRightDown(at: 0.1, swallowedByPan: true)
+        let skippedDecision = skipped.handleRightUp(at: 0.2)
+        harness.check(skippedDecision == .copy(.skippedEmpty, swallow: true) &&
+                      skippedKeys == 0 && skippedSuccess == 0 && ticks == 0,
+                      "空选区 → 零按键、零徽标、零触觉，返回 .skippedEmpty",
+                      "decision=\(skippedDecision) keys=\(skippedKeys) badge=\(skippedSuccess) ticks=\(ticks)")
+
+        // 有选区 + changeCount 变化：发 ⌘C、徽标 + tick。
+        var successCount = 0
         var pasteboard = 0
         let success = CopyPaste()
         success.isEnabled = { true }
+        success.selectionProbe = { .hasSelection }
         success.changeCount = { pasteboard }
         success.emitKey = { _ in pasteboard += 1 }
         success.schedule = { _, work in work() }
-        success.feedback = { flashes.append($0) }
+        success.onSuccess = { successCount += 1 }
         _ = success.handleLeftDown(at: 0)
         success.handleRightDown(at: 0.1, swallowedByPan: true)
-        _ = success.handleRightUp(at: 0.2)
-        harness.check(flashes == [.success] && ticks == 1,
-                      "复制成功 → 图标闪 ✓ 一次 + 触觉一次",
-                      "flash=\(flashes) ticks=\(ticks)")
+        let successDecision = success.handleRightUp(at: 0.2)
+        harness.check(successDecision == .copy(.copied, swallow: true) &&
+                      successCount == 1 && ticks == 1,
+                      "有选区且 changeCount 变化 → 徽标一次 + 触觉一次",
+                      "decision=\(successDecision) badge=\(successCount) ticks=\(ticks)")
 
-        var failFlashes: [FlashKind] = []
-        var failTicks = 0
-        Haptic.performer = { failTicks += 1 }
-        let empty = CopyPaste()
-        empty.isEnabled = { true }
-        empty.changeCount = { 0 }
-        empty.emitKey = { _ in }
-        empty.schedule = { _, work in work() }
-        empty.feedback = { failFlashes.append($0) }
-        _ = empty.handleLeftDown(at: 0)
-        empty.handleRightDown(at: 0.1, swallowedByPan: true)
-        _ = empty.handleRightUp(at: 0.2)
-        harness.check(failFlashes == [.failure] && failTicks == 0,
-                      "空选区 → 图标闪失败一次、无触觉",
-                      "flash=\(failFlashes) ticks=\(failTicks)")
+        // AX 未知 + changeCount 未变：仍发 ⌘C，但静默，无徽标/触觉。
+        ticks = 0
+        var unknownKeys = 0
+        var unknownSuccess = 0
+        let unknown = CopyPaste()
+        unknown.isEnabled = { true }
+        unknown.selectionProbe = { .unknown }
+        unknown.changeCount = { 0 }
+        unknown.emitKey = { _ in unknownKeys += 1 }
+        unknown.schedule = { _, work in work() }
+        unknown.onSuccess = { unknownSuccess += 1 }
+        _ = unknown.handleLeftDown(at: 0)
+        unknown.handleRightDown(at: 0.1, swallowedByPan: true)
+        let unknownDecision = unknown.handleRightUp(at: 0.2)
+        harness.check(unknownDecision == .copy(.emptySelection, swallow: true) &&
+                      unknownKeys == 1 && unknownSuccess == 0 && ticks == 0,
+                      "AX 未知 + changeCount 未变 → 发 ⌘C 但零徽标、零触觉",
+                      "decision=\(unknownDecision) keys=\(unknownKeys) badge=\(unknownSuccess) ticks=\(ticks)")
     }
 
     private static func testCopyPasteMenuAndSettings(_ harness: inout Harness) {

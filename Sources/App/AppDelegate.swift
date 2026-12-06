@@ -55,6 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         set { settings.copyPasteEnabled = newValue }
     }
     private var copyPaste = CopyPaste()
+    private let cursorBadge = CursorBadge()
     private var zoomEngine = ZoomEngine()
     private var zoomTimer: Timer?
     private var zoomRightHeld = false
@@ -148,10 +149,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         copyPaste.isEnabled = { [weak self] in self?.copyPasteEnabled ?? false }
         copyPaste.emitKey = { [weak self] key in self?.postCommandKey(key) }
         copyPaste.onOutcome = { outcome in
-            DebugPan.log(outcome == .copied ? "copy ok" : "copy empty")
+            switch outcome {
+            case .copied: DebugPan.log("copy ok")
+            case .skippedEmpty: DebugPan.log("copy skipped: empty selection")
+            case .emptySelection: DebugPan.log("copy empty")
+            }
         }
-        copyPaste.feedback = { [weak self] kind in
-            self?.menuBar?.flash(kind, for: 0.4)
+        copyPaste.onSuccess = { [weak self] in
+            self?.cursorBadge.show()
         }
     }
 
@@ -184,10 +189,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func configureCopyPasteForTesting(
         changeCount: @escaping () -> Int,
-        schedule: @escaping (TimeInterval, @escaping () -> Void) -> Void
+        schedule: @escaping (TimeInterval, @escaping () -> Void) -> Void,
+        selectionProbe: @escaping () -> SelectionState = { .unknown }
     ) {
         copyPaste.changeCount = changeCount
         copyPaste.schedule = schedule
+        copyPaste.selectionProbe = selectionProbe
     }
 
     // MARK: 生命周期
@@ -220,6 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         trustActivationObserver = nil
         closeCaptureWindow()
         copyPaste.reset()
+        cursorBadge.hide()
         stopZoom()
         cancelPan()
         stopAllInertia()
