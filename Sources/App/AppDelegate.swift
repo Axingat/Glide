@@ -55,7 +55,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         set { settings.copyPasteEnabled = newValue }
     }
     private var copyPaste = CopyPaste()
-    private var middlePasteSwallowUp = false
     private var zoomEngine = ZoomEngine()
     private var zoomTimer: Timer?
     private var zoomRightHeld = false
@@ -165,7 +164,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func resetForTesting() {
         closeCaptureWindow()
         copyPaste.reset()
-        middlePasteSwallowUp = false
         cancelPan()
         stopAllInertia()
         stopZoom()
@@ -586,7 +584,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             closeCaptureWindow()
             copyPaste.reset()
-            middlePasteSwallowUp = false
             cancelPan()
             stopAllInertia()
             destroyTap()
@@ -614,7 +611,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         copyPasteEnabled = value
         if !value {
             copyPaste.reset()
-            middlePasteSwallowUp = false
         }
         persistSettings()
         updateMenu()
@@ -630,7 +626,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func applyTriggerBinding(_ binding: TriggerBinding) {
         triggerBinding = binding
-        middlePasteSwallowUp = false
         copyPaste.reset()
         cancelPan()
         stopAllInertia()
@@ -697,7 +692,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings.zoomStep = ZoomStepConfig.defaultValue
         zoomEngine.stepPerGrid = settings.zoomStep
         copyPaste.reset()
-        middlePasteSwallowUp = false
         applyConfig()
         persistSettings()
         stopAllInertia()
@@ -773,7 +767,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !trusted {
             closeCaptureWindow()
             copyPaste.reset()
-            middlePasteSwallowUp = false
             stopZoom()
             cancelPan()
             stopAllInertia()
@@ -790,7 +783,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             closeCaptureWindow()
             copyPaste.reset()
-            middlePasteSwallowUp = false
             cancelPan()
             stopAllInertia()
             if tap != nil { destroyTap() }
@@ -811,7 +803,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func setTriggerBindingForTesting(_ binding: TriggerBinding) {
         triggerBinding = binding
-        middlePasteSwallowUp = false
+        copyPaste.reset()
         applyConfig()
         updateMenu()
     }
@@ -867,7 +859,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 禁用期间可能漏掉 up 事件，重启用后立即收尾，避免状态卡住。
         closeCaptureWindow()
         copyPaste.reset()
-        middlePasteSwallowUp = false
         stopZoom()
         cancelPan()
         stopAllInertia()
@@ -1401,16 +1392,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         switch event.type {
         case .rightMouseDown, .otherMouseDown:
-            if event.type == .otherMouseDown,
-               button == 2,
-               copyPasteEnabled,
-               !(triggerBinding.kind == .mouse && triggerBinding.buttonNumber == 2) {
-                guard !middlePasteSwallowUp else { return nil }
-                middlePasteSwallowUp = true
-                DebugPan.log("middle paste: post Cmd+V")
-                postCommandKey(CopyPasteConfig.pasteKey)
-                return nil
-            }
             var panStarted = false
             if triggerBinding.kind == .mouse,
                button == triggerBinding.buttonNumber {
@@ -1435,10 +1416,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return panStarted ? nil : Unmanaged.passUnretained(event)
 
         case .rightMouseUp, .otherMouseUp:
-            if event.type == .otherMouseUp, button == 2, middlePasteSwallowUp {
-                middlePasteSwallowUp = false
-                return nil
-            }
             if event.type == .rightMouseUp, button == 1, copyPasteEnabled {
                 switch copyPaste.handleRightUp(at: timestamp) {
                 case .copy(_, let swallow):

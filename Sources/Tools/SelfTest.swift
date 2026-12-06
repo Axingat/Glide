@@ -82,6 +82,7 @@ enum SelfTest {
         testCustomTriggerWindow(&harness)
         testCopyPasteChords(&harness)
         testPasteChords(&harness)
+        testMiddleClickPassesThrough(&harness)
         testGestureZoomEventShape(&harness)
         testZoomAccumulation(&harness)
         testZoomFrameCap(&harness)
@@ -489,6 +490,34 @@ enum SelfTest {
         guardRightUp.setIntegerValueField(.mouseEventButtonNumber, value: 1)
         _ = guardDelegate.handle(event: guardRightUp)
         guardDelegate.resetForTesting()
+    }
+
+    private static func testMiddleClickPassesThrough(_ harness: inout Harness) {
+        print("\n[复制粘贴] 中键交还系统")
+
+        let delegate = AppDelegate()
+        delegate.suppressOutputForTesting = true
+        delegate.suppressPersistenceForTesting = true
+        delegate.setTriggerBindingForTesting(.defaultBinding)
+        let point = CGEvent(source: nil)?.location ?? .zero
+        let events: [(CGEventType, String)] = [
+            (.otherMouseDown, "down"),
+            (.otherMouseDragged, "dragged"),
+            (.otherMouseUp, "up"),
+        ]
+        for (type, name) in events {
+            let event = CGEvent(mouseEventSource: nil, mouseType: type,
+                                mouseCursorPosition: point, mouseButton: .center)!
+            event.setIntegerValueField(.mouseEventButtonNumber, value: 2)
+            let passed = delegate.handle(event: event)?.toOpaque() ==
+                Unmanaged.passUnretained(event).toOpaque()
+            harness.check(passed, "中键 \(name) 原样放行")
+        }
+        harness.check(delegate.postedKeyCountForTesting == 0 &&
+                      !delegate.isPanActiveForTesting,
+                      "中键零合成事件、零粘贴",
+                      "keys=\(delegate.postedKeyCountForTesting) pan=\(delegate.isPanActiveForTesting)")
+        delegate.resetForTesting()
     }
 
     private static func testGestureZoomEventShape(_ harness: inout Harness) {
