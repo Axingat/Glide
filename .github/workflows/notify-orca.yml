@@ -23,6 +23,8 @@ jobs:
           NEW_LABEL: ${{ github.event.label.name }}
           COMMENT: ${{ github.event.comment.body }}
           COMMENT_USER_TYPE: ${{ github.event.comment.user.type }}
+          COMMENT_ASSOC: ${{ github.event.comment.author_association }}
+          COMMENT_LOGIN: ${{ github.event.comment.user.login }}
           REPO: ${{ github.repository }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
           ISSUE_TITLE: ${{ github.event.issue.title }}
@@ -39,8 +41,10 @@ jobs:
             reason="labeled $NEW_LABEL"
           elif [ "$KIND" = "issue_comment" ]; then
             case "$COMMENT" in *"/run"*) want=1;; esac
+            # 只信仓库可信身份：OWNER / MEMBER / COLLABORATOR；Bot 与外部人一律不触发。
+            case ",OWNER,MEMBER,COLLABORATOR," in *",$COMMENT_ASSOC,"*) ;; *) want=0;; esac
             [ "$COMMENT_USER_TYPE" = "Bot" ] && want=0
-            reason="comment by $COMMENT_USER_TYPE /run=$(case "$COMMENT" in *"/run"*) echo yes;; *) echo no;; esac)"
+            reason="comment by $COMMENT_LOGIN ($COMMENT_ASSOC/$COMMENT_USER_TYPE) /run=$(case "$COMMENT" in *"/run"*) echo yes;; *) echo no;; esac)"
           fi
           echo "kind=$KIND action=$ACTION want=$want ($reason)"
           if [ "$want" != "1" ]; then
