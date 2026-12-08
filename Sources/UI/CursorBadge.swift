@@ -192,7 +192,8 @@ final class CursorBadge {
 enum Haptic {
     static var performer: (() -> Void)?
 
-    static func tick() {
+    /// macOS 没有公开的 light pattern；`.alignment` 是系统提供的最轻反馈。
+    static func light() {
         if let performer {
             performer()
             return

@@ -24,7 +24,7 @@ codesign -dv "Glide.app"
 ./.build/GlideSelfTest --pan-harness
 ```
 
-`--self-test` 只跑纯逻辑（平移状态机、目标策略矩阵、主导轴锁定、两轴惯性、触发键捕获/复制粘贴、日志、appKey 缓存、Settings 迁移、滚轮零处理），不创建窗口，不需要辅助功能权限。
+`--self-test` 只跑纯逻辑（平移状态机、目标策略矩阵、主导轴锁定、两轴惯性、惯性窗口绑定、触发键捕获/复制粘贴、完整 ⌘ 组合键、日志、appKey 缓存、Settings 迁移、滚轮零处理），不创建窗口，不需要辅助功能权限。
 
 `--pan-harness` 用透明测试窗口里的 `NSScrollView`，把 `PanMachine` 产生的真实水平/垂直事件直接投进去，对「不在末端 / 已到 maxX」做对比，并把光标 warp 到屏幕右缘构造 location 固定、raw delta 非零的拖动；还对比“自由 vs horizontalOnly”的水平带抖动 y 漂移；同样不需要辅助功能权限。
 
@@ -153,12 +153,13 @@ tail -f /tmp/glide-debug-pan.log
 
 默认开启。菜单「复制粘贴 ▸ 开 / 关」，没有其他开关。
 
-- **复制：按住左键 + 轻点右键**。右键按下后 <250ms 且累计位移 <4pt 时发 `⌘C`，并吞掉这次右键 up，避免弹出右键菜单。左键 down/up/drag 始终原样放行。
+- **复制：按住左键 + 轻点右键**。右键按下后 <250ms 且累计位移 <4pt 时发完整 `⌘C`，并吞掉这次右键 up，避免弹出右键菜单。左键 down/up/drag 始终原样放行。
 - 复制后**选区保持原样**：不发 `←`、不合成单击、不折叠选区，也不发 `⌘C` 之外的任何按键。
-- **粘贴：按住右键 + 轻点左键**。右键按下后累计位移 ≤3pt 时左键 down 触发 `⌘V`，吞掉这次左键 down/up 与右键 up，不产生点击副作用。
+- **粘贴：按住右键 + 轻点左键**。右键按下后累计位移 ≤3pt 时左键 down 触发完整 `⌘V`，吞掉这次左键 down/up 与右键 up，不产生点击副作用。
 - 按住右键先拖动（累计 >3pt）再点左键 → 判为平移，左键事件零副作用。
 - 发 `⌘C` 前先用 AX 读焦点元素的 `AXSelectedText`：空串或全空白 → 直接跳过，不发键、不触觉、不弹徽标；AX 不支持/报错按未知处理，继续正常复制。
-- 成功判定用 `NSPasteboard.changeCount` 前后比对：变化 → 光标旁绿色 ✓ 徽标（22pt，0.06s 淡入 / 0.35s 停留 / 0.2s 淡出）+ 一次触觉 tick；未变 → 完全静默，无徽标、无 tick、不补发按键。
+- 成功判定用 `NSPasteboard.changeCount` 前后比对：变化 → 光标旁绿色 ✓ 徽标（22pt，0.06s 淡入 / 0.35s 停留 / 0.2s 淡出）+ 一次 `NSHapticFeedbackManager` 轻触觉（`.alignment`，macOS 没有公开的 light pattern）；未变 → 完全静默，无徽标、无触觉、不补发按键。
+- 合成是一个完整四步序列：Command `flagsChanged` 按下 → C/V `keyDown` → C/V `keyUp` → Command `flagsChanged` 抬起。只给字母键带 flag 在 Terminal 等应用不稳定；序列全部带自识别标记，Glide 的 tap 跳过。
 - **中键不再参与复制粘贴**，完全交还应用；即使设为平移触发键，也只按平移规则工作。
 - 复制/粘贴不影响右键/后退/前进平移；普通左键单击/双击/拖选/拖放零拦截。
 
@@ -192,9 +193,11 @@ tail -f /tmp/glide-debug-pan.log
   - **发送只有一条路径**：`continuous=1`、不写 scroll/momentum phase 字段、8ms、像素 point + fixed；只有无相位一条发送路径。
   - 拖动阶段由固定 **8ms** timer 排空，每轴每 tick 最多 **48pt**（约 6000pt/s）；积压上限 **96pt（2 帧）**，超出按比例丢弃并记 `pan clamp dropped=N`。单帧不拆分，27pt 输入一帧发完；一次性 100pt 大跳按 48 + 48 + 4 三帧守恒。
   - **松手后动量不走队列、不受 48pt/tick 限制**：每 8ms 直接发 `v × dt`（亚像素交给 fixed），v 单调衰减；松手时把未发完的拖动积压折算进初速（`v0 = 拖动速度 + backlog/8ms`），初速固定封顶 8000pt/s。
+  - **惯性绑定松手时的窗口**：`CGWindowListCopyWindowInfo` 捕获鼠标下最前面的 layer 0 窗口，记录 windowID / owner pid / frame / anchor；拖动阶段仍按鼠标位置投递，只有动量帧定向到绑定窗口（event location=anchor，目标 pid + 私有字段 51/58，`postToPid`）。鼠标移到别的窗口不会改变投递目标。
+  - 绑定窗口每 100ms 探活一次（单 windowID 查询，检查 owner pid 与 `kCGWindowIsOnscreen`）；关闭、最小化、隐藏或切空间 → 立即停止并丢弃剩余惯性，绝不回退 cghid。到滚动边界时事件仍只落在原窗口，系统忽略，不会转投其他窗口。
   - 非自由模式**一帧只发一个轴**；锁定轴的次轴位移直接丢弃不 flush；`none`/`rangeUnknown` 才双轴同帧，并各自限速。切轴日志：`axis switch horizontal→vertical reason=...`。
   - 亚像素用 fixed 承载：每帧 `points` 可不足 1 点，`point` 取整、`fixed = points*65536/10`（16.16 定点）；只有 point 与 fixed 都为 0 时才跳过。
-  - 三个 delta 字段按 OpenLogi 写序写满：整数行 → fixed-point → point，point 最后写保证像素精度；投放用 `.cghidEventTap` + `CGEventSource(stateID: .hidSystemState)`。
+  - 三个 delta 字段按 OpenLogi 写序写满：整数行 → fixed-point → point，point 最后写保证像素精度；拖动阶段用 `.cghidEventTap` + `CGEventSource(stateID: .hidSystemState)`，动量阶段按绑定窗口 `postToPid`。
   - 惯性阈值 5 pt/s；跨阈值前那帧即使 <1 点也发完再停，之后不再发；松手后每帧距离强制非递增。
   - 自由模式加次轴死区：`|minor| < 20% × |major|` 时次轴发 0；真 45° 斜拖两轴都发。
   - 平移开始先用**同一 App（pid + bundle id）的缓存**立即定轴策略（TTL 45s，最多 16 个 App，LRU 淘汰；只存三态/时间戳/appKey，不留元素链）；没有缓存则先按自由两轴立即发，AX 探测在后台，结果只影响后续帧。
@@ -231,12 +234,17 @@ tail -f /tmp/glide-debug-pan.log
 6. 快速短按（不移动）：鼠标触发键重放点击，键盘触发键重放按键。
 7. 按其他鼠标/键盘输入：完全不受影响，也不会触发平移。
 8. 菜单关掉「启用」：所有鼠标/键盘事件恢复原生行为，App 不再拦截。
+9. 多窗口惯性：在窗口 A 快速拖动并松手，立即把鼠标移进窗口 B：
+   - B 完全不动；A 继续原来的惯性直到自然减速或到达边界；
+   - 惯性中关闭 A：剩余滚动立即停止，B 仍不动。
+10. Terminal 复制/粘贴：选中终端文字 → 左键按住 + 右键轻点，剪贴板更新且有一次轻触觉；右键按住 + 左键轻点粘贴生效。空选区/复制失败不应有触觉或徽标。
 
 ## 实现侧已知限制
 
 - **自定义窗口会吞掉捕获输入**：窗口打开期间窗口外的第一个鼠标/键盘输入不会触发它原本的动作；Enter/Esc 固定用于确认/取消，不参与绑定。
 - **空选区/复制失败静默**：AX 预检为空时不发 `⌘C`；`changeCount` 未变时也不弹徽标、不给触觉。
 - **粘贴组合键**：右键按住后累计位移 >3pt 即按平移处理，不再粘贴；左键 down/up 会被吞掉。
+- **滚动边界不可通用探测**：惯性绑定窗口到边界后，后续动量事件仍只投递给原窗口并被系统忽略，不会转移；Glide 不读取各 App 的 AX 滚动条位置来提前取消发动机。
 - **中键**：不再被 Glide 拦截，原生自动滚动等行为恢复；把它设为平移触发键时才按平移规则处理。
 - **合成无相位 continuous 事件并非所有 App 都认**：Electron/游戏/远程桌面/部分 Java 应用可能表现异常；这是目标 App 的事件处理差异。
 - **短按判定靠 3 点 / 250 ms**：手抖超过 3 点会被当成平移，长按超过 250 ms 则不会再触发点击重放。

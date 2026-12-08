@@ -84,6 +84,8 @@ enum SelfTest {
         testPasteChords(&harness)
         testMiddleClickPassesThrough(&harness)
         testCopyPasteFeedback(&harness)
+        testCommandChordShape(&harness)
+        testInertiaWindowBinding(&harness)
         testCursorBadge(&harness)
         testCopyPasteMenuAndSettings(&harness)
         testGestureZoomEventShape(&harness)
@@ -709,6 +711,105 @@ enum SelfTest {
                       "decision=\(unknownDecision) keys=\(unknownKeys) badge=\(unknownSuccess) ticks=\(ticks)")
     }
 
+    private static func testCommandChordShape(_ harness: inout Harness) {
+        print("\n[复制粘贴] 完整 ⌘ 组合键")
+
+        let copyEvents = SyntheticKeyChord.events(for: CopyPasteConfig.copyKey)
+        let copyCodes = copyEvents.map {
+            $0.getIntegerValueField(.keyboardEventKeycode)
+        }
+        harness.check(copyEvents.count == 4 &&
+                      copyCodes == [55, Int64(CopyPasteConfig.copyKey),
+                                    Int64(CopyPasteConfig.copyKey), 55] &&
+                      copyEvents.map { $0.type.rawValue } == [
+                          CGEventType.flagsChanged.rawValue,
+                          CGEventType.keyDown.rawValue,
+                          CGEventType.keyUp.rawValue,
+                          CGEventType.flagsChanged.rawValue,
+                      ],
+                      "⌘C = Command down → C down/up → Command up",
+                      "codes=\(copyCodes) types=\(copyEvents.map { $0.type.rawValue })")
+        harness.check(copyEvents[0].flags == .maskCommand &&
+                      copyEvents[1].flags == .maskCommand &&
+                      copyEvents[2].flags == .maskCommand &&
+                      copyEvents[3].flags.isEmpty &&
+                      copyEvents.allSatisfy { SyntheticScroll.isMine($0) },
+                      "⌘C 四步 flags 正确且全部带自识别标记")
+
+        let pasteEvents = SyntheticKeyChord.events(for: CopyPasteConfig.pasteKey)
+        let pasteCodes = pasteEvents.map {
+            $0.getIntegerValueField(.keyboardEventKeycode)
+        }
+        harness.check(pasteCodes == [55, Int64(CopyPasteConfig.pasteKey),
+                                     Int64(CopyPasteConfig.pasteKey), 55],
+                      "⌘V 使用 pasteKey 并保持同一四步结构",
+                      "codes=\(pasteCodes)")
+    }
+
+    private static func testInertiaWindowBinding(_ harness: inout Harness) {
+        print("\n[惯性] 窗口绑定 / 跨窗口不转移")
+
+        let targetA = InertiaTarget(windowID: 101,
+                                    pid: 501,
+                                    frame: CGRect(x: 0, y: 0,
+                                                  width: 500, height: 400),
+                                    anchor: CGPoint(x: 120, y: 80))
+        let cursorInB = CGPoint(x: 800, y: 100)
+
+        var policy = InertiaTargetPolicy()
+        policy.bind(targetA)
+        harness.check(policy.target == targetA &&
+                      policy.route(targetAlive: true) == .bound(targetA),
+                      "绑定 A 后即使鼠标在 B，仍投递 A")
+        harness.check(!policy.cursorInsideTarget(cursorInB) &&
+                      policy.route(targetAlive: true) == .bound(targetA),
+                      "投递决策与鼠标当前位置无关")
+        harness.check(policy.route(targetAlive: false) == .drop,
+                      "A 关闭/销毁 → drop，绝不回退到 B")
+        policy.reset()
+        harness.check(policy.target == nil &&
+                      policy.route(targetAlive: true) == .cursor,
+                      "无绑定 → 保持旧 cghid 行为")
+
+        let event = SyntheticScroll.wheelGridEvent(axis: .vertical,
+                                                   deltaPoints: 12)!
+        SyntheticScroll.address(event, to: targetA)
+        let windowField = CGEventField(rawValue: 51)!
+        let routeField = CGEventField(rawValue: 58)!
+        // 91/92 在部分系统上是只读的 WindowServer 路由字段；真正可写且用于
+        // 把 pid 事件绑定到窗口的是目标 pid、私有 51（窗口号）和 58（路由标志）。
+        harness.check(event.location == targetA.anchor &&
+                      event.getIntegerValueField(.eventTargetUnixProcessID) == Int64(targetA.pid) &&
+                      event.getIntegerValueField(windowField) == Int64(targetA.windowID) &&
+                      event.getIntegerValueField(routeField) == 1 &&
+                      SyntheticScroll.isMine(event),
+                      "定向事件写入 anchor/pid/window 字段并保持自识别",
+                      "loc=\(event.location) pid=\(event.getIntegerValueField(.eventTargetUnixProcessID)) f51=\(event.getIntegerValueField(windowField)) f58=\(event.getIntegerValueField(routeField)) mine=\(SyntheticScroll.isMine(event))")
+
+        let delegate = AppDelegate()
+        delegate.suppressOutputForTesting = true
+        delegate.suppressPersistenceForTesting = true
+        delegate.inertiaTargetAliveCheckIntervalForTesting = 0
+        delegate.windowTargetAliveForTesting = { _ in true }
+        delegate.startMomentumForTesting(target: targetA,
+                                        velocity: 2.0,
+                                        timestamp: 0)
+        delegate.stepMomentumForTesting(at: 0.008)
+        harness.check(delegate.isInertiaActiveForTesting &&
+                      delegate.lastMomentumTargetForTesting == targetA,
+                      "A 存活 → 动量继续且投递目标仍是 A",
+                      "active=\(delegate.isInertiaActiveForTesting)")
+
+        delegate.windowTargetAliveForTesting = { _ in false }
+        delegate.stepMomentumForTesting(at: 0.016)
+        harness.check(!delegate.isInertiaActiveForTesting &&
+                      delegate.lastMomentumTargetForTesting == targetA &&
+                      delegate.momentumDropCountForTesting == 1,
+                      "A 关闭 → 停止发动机并丢弃剩余惯性，不投递 B",
+                      "active=\(delegate.isInertiaActiveForTesting) drops=\(delegate.momentumDropCountForTesting)")
+        delegate.resetForTesting()
+    }
+
     private static func testCopyPasteMenuAndSettings(_ harness: inout Harness) {
         print("\n[复制粘贴] 菜单收敛 / 设置持久化 / 旧折叠键")
 
@@ -1192,8 +1293,8 @@ enum SelfTest {
             harness.check(false, "能读取 Glide.app/Contents/Info.plist")
             return
         }
-        harness.check(info["CFBundleShortVersionString"] as? String == "1.2",
-                      "CFBundleShortVersionString = 1.2")
+        harness.check(info["CFBundleShortVersionString"] as? String == "1.3",
+                      "CFBundleShortVersionString = 1.3")
         harness.check(info["CFBundleVersion"] as? String == "3",
                       "CFBundleVersion = 3")
         harness.check(info["CFBundleIdentifier"] as? String == "local.glide",
