@@ -1,7 +1,7 @@
 # 未公证分发：Homebrew 7 已移除 --no-quarantine，安装后按下述 caveats 清 quarantine。
 cask "glide-scroll" do
-  version "1.2"
-  sha256 "19f7cae188fb98f0cd5eacb52aff835330613a438cc9fc25af161eeab600c2ef"
+  version "1.3"
+  sha256 "823eec7a88aed690e4a14009006706cc6197a47da243cf119530d7f1ec2592a8"
 
   url "https://github.com/Axingat/Glide/releases/download/v#{version}/Glide-#{version}.zip"
   name "Glide"
