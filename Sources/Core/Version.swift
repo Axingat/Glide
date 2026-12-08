@@ -166,6 +166,9 @@ enum UpdateCheckError: Error, Equatable, LocalizedError {
         case .invalidResponse:
             return "服务器响应无效"
         case .badStatus(let code):
+            if code == 403 || code == 429 {
+                return "服务器返回 HTTP \(code)（可能被 GitHub 限流）"
+            }
             return "服务器返回 HTTP \(code)"
         case .invalidRelease(let detail):
             return "release 数据无效：\(detail)"
