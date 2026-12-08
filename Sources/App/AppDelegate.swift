@@ -868,6 +868,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.messageText = title
         alert.informativeText = message
         alert.alertStyle = .informational
+        NSApp.activate(ignoringOtherApps: true)
         if let actionTitle {
             alert.addButton(withTitle: actionTitle)
             alert.addButton(withTitle: "稍后")
