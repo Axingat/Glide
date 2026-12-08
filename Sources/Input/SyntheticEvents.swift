@@ -51,6 +51,23 @@ enum SyntheticScroll {
         return event
     }
 
+    /// 把滚动事件定向到惯性绑定窗口：Anchor 保持窗口内滚动上下文，
+    /// 目标 pid + window 字段让 AppKit 把事件交给原窗口，而不是鼠标下的窗口。
+    static func address(_ event: CGEvent, to target: InertiaTarget) {
+        event.location = target.anchor
+        event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(target.pid))
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointer,
+                                   value: Int64(target.windowID))
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent,
+                                   value: Int64(target.windowID))
+        if let windowField = CGEventField(rawValue: 51) {
+            event.setIntegerValueField(windowField, value: Int64(target.windowID))
+        }
+        if let routeField = CGEventField(rawValue: 58) {
+            event.setIntegerValueField(routeField, value: 1)
+        }
+    }
+
     /// 给重放的触发键点击打标记，避免被自己的 tap 再当成触发键按下。
     static func markForReplay(_ event: CGEvent) {
         mark(event)

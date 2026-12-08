@@ -164,7 +164,7 @@ final class CopyPaste {
     private func finish(_ outcome: CopyOutcome) {
         if outcome == .copied {
             onSuccess()
-            Haptic.tick()
+            Haptic.light()
         }
         onOutcome(outcome)
     }

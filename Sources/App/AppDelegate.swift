@@ -55,6 +55,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         set { settings.copyPasteEnabled = newValue }
     }
     private var copyPaste = CopyPaste()
+    private var inertiaPolicy = InertiaTargetPolicy()
+    private var targetAliveSnapshot = true
+    private var targetAliveChecked = false
+    private var targetAliveCheckedAt: TimeInterval = 0
     private let cursorBadge = CursorBadge()
     private var zoomEngine = ZoomEngine()
     private var zoomTimer: Timer?
@@ -135,6 +139,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var copyPasteEnabledForTesting: Bool { copyPasteEnabled }
     var postedKeyCountForTesting = 0
     private(set) var postedKeyForTesting: PostedKeyForTesting?
+    var windowTargetAliveForTesting: ((InertiaTarget) -> Bool)?
+    var windowTargetCaptureForTesting: ((CGPoint) -> InertiaTarget?)?
+    var inertiaTargetAliveCheckIntervalForTesting: TimeInterval?
+    private(set) var lastMomentumTargetForTesting: InertiaTarget?
+    private(set) var momentumDropCountForTesting = 0
+    var isInertiaActiveForTesting: Bool {
+        verticalAxis.engine.active || horizontalAxis.engine.active
+    }
     private(set) var zoomFrameCountForTesting = 0
     private(set) var lastZoomFrameForTesting: ZoomFrame?
     private(set) var lastCommandScrollForTesting: CGEvent?
@@ -171,6 +183,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func drainGridForTesting() {
         drainGrid()
+    }
+
+    func startMomentumForTesting(target: InertiaTarget?,
+                                 velocity: Double,
+                                 timestamp: TimeInterval) {
+        stopAllInertia()
+        inertiaPolicy.bind(target)
+        targetAliveChecked = false
+        targetAliveSnapshot = true
+        targetAliveCheckedAt = timestamp
+        gridFreeMode = false
+        gridSelectedAxis = .vertical
+        lastMomentumHorizontal = 0
+        lastMomentumVertical = 0
+        _ = verticalAxis.engine.start(velocity: velocity,
+                                      axis: .vertical,
+                                      timestamp: timestamp)
+    }
+
+    func stepMomentumForTesting(at now: TimeInterval) {
+        stepGridMomentum(now: now)
     }
 
     func resetForTesting() {
@@ -1107,6 +1140,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                          timestamp: timestamp) {
                 started = true
             }
+            if started {
+                // 惯性归属于松手时鼠标所在的窗口，之后不再跟随鼠标。
+                let point = mouseUpEvent?.location
+                    ?? keyUpEvent?.location
+                    ?? CGEvent(source: nil)?.location
+                    ?? .zero
+                bindInertiaTarget(at: point)
+            }
             stopGridTimer()
             if started { startGridTimer() }
             return true
@@ -1278,27 +1319,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func postCommandKey(_ keyCode: CGKeyCode) {
-        guard let source = CGEventSource(stateID: .hidSystemState),
-              let down = CGEvent(keyboardEventSource: source,
-                                 virtualKey: keyCode,
-                                 keyDown: true),
-              let up = CGEvent(keyboardEventSource: source,
-                               virtualKey: keyCode,
-                               keyDown: false) else { return }
-        down.flags = .maskCommand
-        up.flags = .maskCommand
-        SyntheticScroll.markForSynthetic(down)
-        SyntheticScroll.markForSynthetic(up)
+        let events = SyntheticKeyChord.events(for: keyCode)
+        guard events.count == 4,
+              events[1].type == .keyDown,
+              events[2].type == .keyUp else { return }
         postedKeyCountForTesting += 1
         postedKeyForTesting = PostedKeyForTesting(keyCode: Int64(keyCode),
-                                                    flags: down.flags,
+                                                    flags: events[1].flags,
                                                     tap: .cghidEventTap,
-                                                    marked: SyntheticScroll.isMine(down) &&
-                                                            SyntheticScroll.isMine(up))
+                                                    marked: events.allSatisfy {
+                                                        SyntheticScroll.isMine($0)
+                                                    })
         guard !suppressOutputForTesting else { return }
-        down.post(tap: .cghidEventTap)
+        // Command 按下与主键 down 紧邻；主键 up 后再抬 Command。
+        events[0].post(tap: .cghidEventTap)
+        events[1].post(tap: .cghidEventTap)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) {
-            up.post(tap: .cghidEventTap)
+            events[2].post(tap: .cghidEventTap)
+            events[3].post(tap: .cghidEventTap)
         }
     }
 
@@ -1657,12 +1695,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             gridPacer = GridPacer()
             lastMomentumHorizontal = 0
             lastMomentumVertical = 0
+            inertiaPolicy.reset()
             stopGridTimer()
         }
     }
 
     /// 动量阶段直接发 v×dt，不走 GridPacer、不受 10pt/tick 限速。
     private func stepGridMomentum(now: TimeInterval) {
+        let route = inertiaRoute(at: now)
+        let target: InertiaTarget?
+        switch route {
+        case .drop:
+            momentumDropCountForTesting += 1
+            DebugPan.log("inertia target gone; drop remaining momentum")
+            stopAllInertia()
+            return
+        case .bound(let bound):
+            lastMomentumTargetForTesting = bound
+            target = bound
+        case .cursor:
+            target = nil
+        }
+
         let hFrame = horizontalAxis.engine.step(now: now)
         let vFrame = verticalAxis.engine.step(now: now)
         var h = hFrame?.delta ?? 0
@@ -1672,16 +1726,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let d = FreeAxisDeadzone.apply(horizontal: h, vertical: v)
             h = d.horizontal
             v = d.vertical
-            postGridMomentum(axis: .horizontal, delta: h)
-            postGridMomentum(axis: .vertical, delta: v)
+            postGridMomentum(axis: .horizontal, delta: h, target: target)
+            postGridMomentum(axis: .vertical, delta: v, target: target)
         } else {
             guard let axis = gridSelectedAxis else { return }
-            postGridMomentum(axis: axis, delta: axis == .horizontal ? h : v)
+            postGridMomentum(axis: axis,
+                             delta: axis == .horizontal ? h : v,
+                             target: target)
         }
     }
 
     /// 松手后距离硬性非递增；定时器抖动导致本帧变大时压回上一帧。
-    private func postGridMomentum(axis: ScrollAxis, delta: Double) {
+    private func postGridMomentum(axis: ScrollAxis,
+                                  delta: Double,
+                                  target: InertiaTarget?) {
         guard abs(delta) > 1e-12 else { return }
         let previous = axis == .horizontal ? lastMomentumHorizontal : lastMomentumVertical
         var value = delta
@@ -1690,7 +1748,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             value = value < 0 ? -previous : previous
         }
         guard abs(value) > 1e-12 else { return }
-        postWheelGrid(axis: axis, deltaPoints: value)
+        postWheelGrid(axis: axis, deltaPoints: value, target: target)
         if axis == .horizontal {
             lastMomentumHorizontal = abs(value)
         } else {
@@ -1698,7 +1756,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func postWheelGrid(axis: ScrollAxis, deltaPoints: Double) {
+    private func postWheelGrid(axis: ScrollAxis,
+                               deltaPoints: Double,
+                               target: InertiaTarget? = nil) {
         guard let event = SyntheticScroll.wheelGridEvent(axis: axis,
                                                          deltaPoints: deltaPoints) else {
             return
@@ -1713,7 +1773,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard point != 0 || fixed != 0 else { return }
         syntheticPostCount += 1
         if suppressOutputForTesting { return }
-        event.post(tap: .cghidEventTap)
+        if let target {
+            SyntheticScroll.address(event, to: target)
+            event.postToPid(target.pid)
+        } else {
+            event.post(tap: .cghidEventTap)
+        }
     }
 
     private func replayTriggerKey(down: CGEvent, up: CGEvent) {
@@ -1762,7 +1827,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stopGridTimer()
         _ = verticalAxis.engine.cancel()
         _ = horizontalAxis.engine.cancel()
+        gridPacer = GridPacer()
         lastMomentumHorizontal = 0
         lastMomentumVertical = 0
+        inertiaPolicy.reset()
+        targetAliveChecked = false
+        targetAliveSnapshot = true
+    }
+
+    private func bindInertiaTarget(at point: CGPoint) {
+        let target = windowTargetCaptureForTesting?(point)
+            ?? WindowTargetResolver.capture(at: point)
+        inertiaPolicy.bind(target)
+        targetAliveChecked = false
+        targetAliveSnapshot = true
+        if let target {
+            DebugPan.log("inertia target window=\(target.windowID) pid=\(target.pid)")
+        } else {
+            DebugPan.log("inertia target unknown; fallback cursor")
+        }
+    }
+
+    /// 每 100ms 最多查一次存活；返回 drop 时调用方必须停止惯性，
+    /// 绝不在绑定窗口消失后退回 cghid 投递。
+    private func inertiaRoute(at now: TimeInterval) -> InertiaRoute {
+        guard let target = inertiaPolicy.target else { return .cursor }
+        let interval = inertiaTargetAliveCheckIntervalForTesting ?? 0.1
+        if !targetAliveChecked || now - targetAliveCheckedAt >= interval {
+            targetAliveChecked = true
+            targetAliveCheckedAt = now
+            targetAliveSnapshot = windowTargetAliveForTesting?(target)
+                ?? WindowTargetResolver.isAlive(target)
+        }
+        return inertiaPolicy.route(targetAlive: targetAliveSnapshot)
     }
 }
