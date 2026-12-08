@@ -16,14 +16,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private enum MenuLayout {
         static let speedTitle = "滚动速度"
+        static let checkUpdateTitle = "检查更新…"
+        static let checkingUpdateTitle = "检查更新中…"
 
         static func toggleTitle(enabled: Bool) -> String {
             "\(enabled ? "●" : "○") 启用"
+        }
+
+        static func versionTitle(_ version: String) -> String {
+            "Glide \(version)"
         }
     }
 
     private let settingsStore: SettingsStore
     private var settings: Settings
+    private let currentVersionText: String
+    private let currentVersion: SemanticVersion?
+    private let updateStore: UpdateCheckStore
+    private let updateChecker: UpdateChecker
+    private var updateCheckInFlight = false
     private var verticalAxis = AxisRuntime(config: InertiaConfig())
     private var horizontalAxis = AxisRuntime(config: InertiaConfig())
     private var panMachine = PanMachine(config: PanConfig())
@@ -119,6 +130,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var authItem: NSMenuItem!
     private var panButtonRootItem: NSMenuItem!
     private var panButtonMenu: NSMenu!
+    private var updateMenuItem: NSMenuItem!
+    private var versionMenuItem: NSMenuItem!
 
     private var trustActivationObserver: NSObjectProtocol?
     var trustProbeOverride: (() -> Bool)?
@@ -158,9 +171,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let marked: Bool
     }
 
-    init(settingsStore: SettingsStore = SettingsStore()) {
+    init(settingsStore: SettingsStore = SettingsStore(),
+         currentVersion: String? = nil,
+         updateStore: UpdateCheckStore = UpdateCheckStore(),
+         updateChecker: UpdateChecker = UpdateChecker()) {
         self.settingsStore = settingsStore
         self.settings = Settings()
+        let resolvedVersion = currentVersion ?? AppVersion.current()
+        self.currentVersionText = resolvedVersion ?? "未知版本"
+        self.currentVersion = resolvedVersion.flatMap { SemanticVersion(raw: $0) }
+        self.updateStore = updateStore
+        self.updateChecker = updateChecker
         super.init()
         copyPaste.isEnabled = { [weak self] in self?.copyPasteEnabled ?? false }
         copyPaste.emitKey = { [weak self] key in self?.postCommandKey(key) }
@@ -246,6 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshEnvironment(force: true)
         installPrewarmObservers()
         installTrustObserver()
+        startUpdateCheck(automatic: true)
         if DebugPan.enabled {
             let pan = panMachine.config
             DebugPan.log("config enabled=\(enabled) button=\(panButtonNumber) speed=\(panSensitivity) natural=\(pan.naturalScrolling) axisLock=\(pan.axisLock.rawValue) clickThreshold=\(pan.clickDistanceThreshold) tap=\(tap != nil) ax=\(AXIsProcessTrusted())")
@@ -523,6 +545,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         target.addItem(restore)
 
         target.addItem(.separator())
+        updateMenuItem = NSMenuItem(title: MenuLayout.checkUpdateTitle,
+                                    action: #selector(checkForUpdates),
+                                    keyEquivalent: "")
+        updateMenuItem.target = self
+        target.addItem(updateMenuItem)
+
+        versionMenuItem = NSMenuItem(title: MenuLayout.versionTitle(currentVersionText),
+                                     action: nil,
+                                     keyEquivalent: "")
+        versionMenuItem.isEnabled = false
+        target.addItem(versionMenuItem)
+
+        target.addItem(.separator())
         let quit = NSMenuItem(title: "退出 Glide",
                               action: #selector(quit),
                               keyEquivalent: "q")
@@ -759,6 +794,90 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             rebuildTapForTriggerKind(triggerBinding.kind)
         }
         refreshEnvironment(force: true)
+    }
+
+    // MARK: 更新检查
+
+    @objc private func checkForUpdates() {
+        startUpdateCheck(automatic: false)
+    }
+
+    private func startUpdateCheck(automatic: Bool) {
+        guard !updateCheckInFlight else { return }
+        guard let currentVersion else {
+            if !automatic {
+                showUpdateAlert(title: "无法检查更新",
+                                message: "当前版本号不可用。")
+            }
+            return
+        }
+        if automatic, !updateStore.shouldCheck() { return }
+
+        updateCheckInFlight = true
+        updateStore.recordCheck()
+        setUpdateChecking(true)
+        updateChecker.check(currentVersion: currentVersion) { [weak self] result in
+            guard let self else { return }
+            self.updateCheckInFlight = false
+            self.setUpdateChecking(false)
+            switch result {
+            case .success(.newer(let release)):
+                self.showNewVersion(release)
+            case .success(.upToDate):
+                if automatic {
+                    DebugPan.log("update check: up to date")
+                } else {
+                    self.showUpdateAlert(title: "已是最新版本",
+                                         message: "当前版本 \(self.currentVersionText) 已是最新。")
+                }
+            case .failure(let error):
+                if automatic {
+                    DebugPan.log("update check failed: \(error.localizedDescription)")
+                } else {
+                    self.showUpdateAlert(title: "检查更新失败",
+                                         message: error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func setUpdateChecking(_ checking: Bool) {
+        updateMenuItem?.title = checking
+            ? MenuLayout.checkingUpdateTitle
+            : MenuLayout.checkUpdateTitle
+        updateMenuItem?.isEnabled = !checking
+    }
+
+    private func showNewVersion(_ release: ReleaseInfo) {
+        let message = "当前版本 \(currentVersionText)，最新版本 \(release.version)。"
+        guard let url = release.htmlURL else {
+            showUpdateAlert(title: "发现新版本 \(release.tagName)", message: message)
+            return
+        }
+        showUpdateAlert(title: "发现新版本 \(release.tagName)",
+                        message: message,
+                        actionTitle: "打开发布页",
+                        url: url)
+    }
+
+    private func showUpdateAlert(title: String,
+                                 message: String,
+                                 actionTitle: String? = nil,
+                                 url: URL? = nil) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.alertStyle = .informational
+        if let actionTitle {
+            alert.addButton(withTitle: actionTitle)
+            alert.addButton(withTitle: "稍后")
+        } else {
+            alert.addButton(withTitle: "好")
+        }
+        let response = alert.runModal()
+        if let url, actionTitle != nil, response == .alertFirstButtonReturn {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @objc private func quit() {

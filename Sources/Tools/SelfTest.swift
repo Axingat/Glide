@@ -105,6 +105,10 @@ enum SelfTest {
         testZoomModePersists(&harness)
         testZoomLoggingGated(&harness)
         testBundleMetadata(&harness)
+        testVersionComparison(&harness)
+        testReleaseParsing(&harness)
+        testUpdateEvaluation(&harness)
+        testUpdateThrottle(&harness)
         testAppIcon(&harness)
         testAsyncLog(&harness)
         testSettingsDomainMigration(&harness)
@@ -1256,6 +1260,185 @@ enum SelfTest {
         harness.check(lines == ["zoom begin", "zoom end"],
                       "开启时 begin/end 各一行",
                       lines.joined(separator: " | "))
+    }
+
+    private static func testVersionComparison(_ harness: inout Harness) {
+        print("\n[版本] 数字逐段 / 预发布 / 无效输入 / Info.plist")
+
+        func greater(_ lhs: String, _ rhs: String) -> Bool {
+            guard let left = SemanticVersion(raw: lhs),
+                  let right = SemanticVersion(raw: rhs) else { return false }
+            return left > right
+        }
+
+        harness.check(greater("1.10", "1.9") && !greater("1.9", "1.10"),
+                      "1.10 > 1.9（逐段数字）")
+        harness.check(SemanticVersion(raw: "1.3") == SemanticVersion(raw: "v1.3.0"),
+                      "v1.3 == 1.3.0")
+        harness.check(SemanticVersion(raw: "1.3+build.5") == SemanticVersion(raw: "1.3"),
+                      "build 后缀不参与比较")
+        harness.check(greater("1.3", "1.3-beta") && !greater("1.3-beta", "1.3"),
+                      "预发布低于同号正式版")
+        harness.check(greater("1.3-rc.10", "1.3-rc.2"),
+                      "预发布数字段按数字比较")
+
+        let invalid = ["", "v", "1.x", "1..2", "1.3-", "-1.3"]
+        harness.check(invalid.allSatisfy { SemanticVersion(raw: $0) == nil },
+                      "无效版本串返回 nil",
+                      invalid.joined(separator: ","))
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glide-version-\(UUID().uuidString)")
+            .appendingPathComponent("Fixture.bundle")
+        let contents = root.appendingPathComponent("Contents")
+        try? FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        let plist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+        <key>CFBundleIdentifier</key><string>local.glide.test</string>
+        <key>CFBundlePackageType</key><string>BNDL</string>
+        <key>CFBundleShortVersionString</key><string>9.9</string>
+        </dict></plist>
+        """
+        try? plist.write(to: contents.appendingPathComponent("Info.plist"),
+                         atomically: true,
+                         encoding: .utf8)
+        if let bundle = Bundle(path: root.path) {
+            harness.check(AppVersion.current(bundle: bundle) == "9.9",
+                          "AppVersion 读取 CFBundleShortVersionString")
+        } else {
+            harness.check(false, "能加载测试 bundle")
+        }
+    }
+
+    private static func testReleaseParsing(_ harness: inout Harness) {
+        print("\n[Release] tag_name / html_url / 异常 JSON")
+
+        let json = #"{"tag_name":"v1.4","html_url":"https://github.com/Axingat/Glide/releases/tag/v1.4"}"#
+        if let release = try? ReleaseInfo.parse(Data(json.utf8)) {
+            harness.check(release.tagName == "v1.4" &&
+                          release.version == SemanticVersion(raw: "1.4") &&
+                          release.htmlURL?.absoluteString == "https://github.com/Axingat/Glide/releases/tag/v1.4",
+                          "解析 tag_name / html_url")
+        } else {
+            harness.check(false, "解析合法 release JSON")
+        }
+
+        if let release = try? ReleaseInfo.parse(Data(#"{"tag_name":"v1.5"}"#.utf8)) {
+            harness.check(release.htmlURL?.absoluteString ==
+                          "https://github.com/Axingat/Glide/releases/tag/v1.5",
+                          "html_url 缺失时回退到 tag 页面")
+        } else {
+            harness.check(false, "解析仅含 tag_name 的 JSON")
+        }
+
+        harness.check((try? ReleaseInfo.parse(Data("not json".utf8))) == nil,
+                      "坏 JSON 抛错")
+        harness.check((try? ReleaseInfo.parse(Data(#"{"name":"Glide 1.4"}"#.utf8))) == nil,
+                      "缺 tag_name 抛错")
+        harness.check((try? ReleaseInfo.parse(Data(#"{"tag_name":"latest"}"#.utf8))) == nil,
+                      "非法 tag 抛错")
+    }
+
+    private static func testUpdateEvaluation(_ harness: inout Harness) {
+        print("\n[更新] 新版本 / 已最新 / 非 200 / 网络 / 坏 JSON")
+
+        let current = SemanticVersion(raw: "1.3")!
+        let url = UpdateChecker.endpoint
+
+        func evaluate(_ json: String?,
+                      status: Int = 200,
+                      error: Error? = nil) -> Result<UpdateOutcome, UpdateCheckError> {
+            let response = HTTPURLResponse(url: url,
+                                           statusCode: status,
+                                           httpVersion: nil,
+                                           headerFields: nil)
+            return UpdateChecker.evaluate(data: json.map { Data($0.utf8) },
+                                          response: response,
+                                          error: error,
+                                          currentVersion: current)
+        }
+
+        if case .success(.newer(let release)) =
+            evaluate(#"{"tag_name":"v1.4"}"#) {
+            harness.check(release.version == SemanticVersion(raw: "1.4"),
+                          "v1.4 > 当前 1.3 → 新版本")
+        } else {
+            harness.check(false, "新版本结果")
+        }
+
+        if case .success(.upToDate) = evaluate(#"{"tag_name":"v1.3"}"#) {
+            harness.check(true, "v1.3 == 当前 → 已最新")
+        } else {
+            harness.check(false, "相同版本判为已最新")
+        }
+
+        if case .success(.upToDate) = evaluate(#"{"tag_name":"v1.2"}"#) {
+            harness.check(true, "v1.2 < 当前 → 已最新")
+        } else {
+            harness.check(false, "更旧版本判为已最新")
+        }
+
+        if case .failure(.badStatus(403)) = evaluate(#"{"tag_name":"v1.4"}"#, status: 403) {
+            harness.check(true, "非 200 → badStatus")
+        } else {
+            harness.check(false, "非 200 判失败")
+        }
+
+        if case .failure(.network) = evaluate(nil, error: NSError(domain: "test", code: -1009)) {
+            harness.check(true, "网络错误 → network")
+        } else {
+            harness.check(false, "网络错误判失败")
+        }
+
+        if case .failure(.invalidRelease) = evaluate("{broken") {
+            harness.check(true, "坏 JSON → invalidRelease")
+        } else {
+            harness.check(false, "坏 JSON 判失败")
+        }
+
+        let plain = URLResponse(url: url, mimeType: nil,
+                                expectedContentLength: 0, textEncodingName: nil)
+        if case .failure(.invalidResponse) =
+            UpdateChecker.evaluate(data: Data(#"{"tag_name":"v1.4"}"#.utf8),
+                                   response: plain,
+                                   error: nil,
+                                   currentVersion: current) {
+            harness.check(true, "非 HTTP 响应 → invalidResponse")
+        } else {
+            harness.check(false, "非 HTTP 响应判失败")
+        }
+    }
+
+    private static func testUpdateThrottle(_ harness: inout Harness) {
+        print("\n[更新节流] 24h / 时钟回拨 / UserDefaults 记录")
+
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        harness.check(UpdateThrottle.shouldCheck(lastCheck: nil, now: now),
+                      "无记录时检查")
+        harness.check(!UpdateThrottle.shouldCheck(
+                        lastCheck: now.addingTimeInterval(-(24 * 3600 - 1)), now: now),
+                      "23h59m59s 内不检查")
+        harness.check(UpdateThrottle.shouldCheck(
+                        lastCheck: now.addingTimeInterval(-24 * 3600), now: now),
+                      "满 24h 检查")
+        harness.check(UpdateThrottle.shouldCheck(
+                        lastCheck: now.addingTimeInterval(3600), now: now),
+                      "last-check 在未来仍检查，避免时钟回拨卡死")
+
+        let suite = "glide-selftest-update-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var clock = now
+        let store = UpdateCheckStore(defaults: defaults, now: { clock })
+        harness.check(store.shouldCheck(), "存储无记录时检查")
+        store.recordCheck()
+        harness.check(store.lastCheck == now && !store.shouldCheck(),
+                      "记录 last-check 后 24h 内跳过")
+        clock = now.addingTimeInterval(24 * 3600)
+        harness.check(store.shouldCheck(), "存储满 24h 后再次检查")
     }
 
     private static func testAppIcon(_ harness: inout Harness) {
@@ -2688,12 +2871,12 @@ enum SelfTest {
     private static func testMenuAndStorage(_ harness: inout Harness) {
         print("\n[菜单/存储] 授权项 / 复制粘贴 / 缩放 / 顶层顺序 / 触发键固定项 / 遗留键")
 
-        let delegate = AppDelegate()
+        let delegate = AppDelegate(currentVersion: "1.3")
         delegate.trustProbeOverride = { false }
         let menu = delegate.menuTreeForTesting()
         let visible = menu.items.filter { !$0.isSeparatorItem && !$0.isHidden }
         let titles = visible.map { $0.title }
-        harness.check(titles.count == 8 &&
+        harness.check(titles.count == 10 &&
                       titles[0] == "● 启用" &&
                       titles[1] == "辅助功能授权（未授权，点此请求…）" &&
                       titles[2] == "滚动速度" &&
@@ -2701,9 +2884,17 @@ enum SelfTest {
                       titles[4] == "缩放" &&
                       titles[5] == "触发键：鼠标右键" &&
                       titles[6] == "恢复默认" &&
-                      titles[7] == "退出 Glide",
-                      "顶层顺序：启用 / 授权 / 滚动速度 / 复制粘贴 / 缩放 / 触发键",
+                      titles[7] == "检查更新…" &&
+                      titles[8] == "Glide 1.3" &&
+                      titles[9] == "退出 Glide",
+                      "顶层顺序：启用 / 授权 / 滚动速度 / 复制粘贴 / 缩放 / 触发键 / 更新 / 版本",
                       titles.joined(separator: " / "))
+        harness.check(visible[8].isEnabled == false &&
+                      visible[7].isEnabled &&
+                      visible[7].action != nil,
+                      "版本项禁用展示，检查更新项可点击")
+        harness.check(titles[8] == "Glide 1.3",
+                      "菜单版本取自当前版本，不硬编码")
         harness.check(!titles.contains("平移设置") &&
                       !titles.contains("方向反转") &&
                       !titles.contains { $0.contains("轴锁定") },
