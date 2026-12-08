@@ -849,7 +849,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func showNewVersion(_ release: ReleaseInfo) {
-        let message = "当前版本 \(currentVersionText)，最新版本 \(release.version)。"
+        let message = "当前版本 \(currentVersionText)，最新版本 \(release.tagName)。"
         guard let url = release.htmlURL else {
             showUpdateAlert(title: "发现新版本 \(release.tagName)", message: message)
             return
