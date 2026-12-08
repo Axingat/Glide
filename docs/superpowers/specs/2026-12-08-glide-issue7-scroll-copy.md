@@ -27,7 +27,7 @@ issue #7 报告三个问题：
 
 - 不检测滚动容器是否真的到达内容边界（无通用 API）；到边界后事件仍只投递给原窗口，系统自然忽略，剩余惯性不会转移。
 - 不改变普通滚轮、缩放、触发键、轴锁定策略。
-- 不改版本号、不 build/上传发布包、不改 Homebrew tap、不开 PR、不合并 main。
+- 版本升 1.3（`CFBundleShortVersionString`），README 下载文件名同步 `Glide-1.3.zip`；不 build/上传发布包、不改 Homebrew tap（`dist.sh` 回填 version/sha）、不开 PR、不合并 main。
 
 ## 关键设计
 

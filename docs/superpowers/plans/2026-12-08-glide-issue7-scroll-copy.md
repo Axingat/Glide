@@ -70,9 +70,10 @@
 ### Task 4: 文档与交付
 
 **Files:**
-- Modify: `README.md`、`docs/DEVELOPMENT.md`
+- Modify: `README.md`、`docs/DEVELOPMENT.md`、`Info.plist`、`Sources/Tools/SelfTest.swift`
 
-- [x] **Step 1:** README 增加惯性绑定窗口、原窗口关闭停止、复制触觉、Terminal ⌘C/⌘V。
+- [x] **Step 1:** README 增加惯性绑定窗口、原窗口关闭停止、复制触觉、Terminal ⌘C/⌘V，并把下载文件名改为 `Glide-1.3.zip`。
+- [x] **Step 1b:** `CFBundleShortVersionString` 升 1.3；自检版本断言同步 1.3；cask 的 version/sha 留给 `dist.sh` 回填。
 - [x] **Step 2:** DEVELOPMENT 同步实现细节、探活频率、定向字段与人工验收。
 - [x] **Step 3:** `./build.sh` + `./.build/GlideSelfTest --self-test`，全绿。
 - [x] **Step 4:** 提交并 push 当前分支，报告 SHA、测试输出、逐条验收证据。

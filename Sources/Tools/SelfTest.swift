@@ -1293,8 +1293,8 @@ enum SelfTest {
             harness.check(false, "能读取 Glide.app/Contents/Info.plist")
             return
         }
-        harness.check(info["CFBundleShortVersionString"] as? String == "1.2",
-                      "CFBundleShortVersionString = 1.2")
+        harness.check(info["CFBundleShortVersionString"] as? String == "1.3",
+                      "CFBundleShortVersionString = 1.3")
         harness.check(info["CFBundleVersion"] as? String == "3",
                       "CFBundleVersion = 3")
         harness.check(info["CFBundleIdentifier"] as? String == "local.glide",

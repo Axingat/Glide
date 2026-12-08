@@ -29,7 +29,7 @@ xattr -dr com.apple.quarantine /Applications/Glide.app
 
 ### 手动
 
-1. 从 [Releases](https://github.com/Axingat/Glide/releases/latest) 下载 `Glide-1.2.zip` 并解压。
+1. 从 [Releases](https://github.com/Axingat/Glide/releases/latest) 下载 `Glide-1.3.zip` 并解压。
 2. 把 `Glide.app` 拖进「应用程序」。
 3. 首次打开：右键 App →「打开」，或到「系统设置 › 隐私与安全性」点「仍要打开」（未公证）。
 
